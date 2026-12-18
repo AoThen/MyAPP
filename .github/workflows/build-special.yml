@@ -1,0 +1,403 @@
+name: Build-Special
+
+on:
+  workflow_dispatch:
+    inputs:
+      project:
+        description: '选择要构建的项目'
+        required: true
+        default: haven
+        type: choice
+        options:
+          - haven
+          - opencode-mobile
+          - tailscale
+      signing:
+        description: '签名选择（auto=按项目现状）'
+        required: true
+        default: auto
+        type: choice
+        options:
+          - auto
+          - secrets
+          - legado
+          - tvboxosc
+      package_name:
+        description: 'opencode-mobile 包名 applicationId（留空 = 默认 cc.agentlabs.opencode；仅 opencode-mobile 生效）'
+        required: false
+        default: ''
+        type: string
+      app_name:
+        description: 'opencode-mobile 应用显示名称（留空 = 默认 OpenCode；仅 opencode-mobile 生效）'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+  actions: write
+
+env:
+  INPUT_SIGNING: ${{ inputs.signing }}
+
+jobs:
+  haven:
+    name: Build-Haven
+    if: inputs.project == 'haven'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Delete workflow runs
+        uses: Mattraks/delete-workflow-runs@v2
+        with:
+          token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          retain_days: 7
+          keep_minimum_runs: 1
+
+      - name: Resolve Signing
+        id: signing
+        uses: ./.github/actions/resolve-signing
+        with:
+          signing: ${{ env.INPUT_SIGNING }}
+          default_signing: secrets
+
+      - name: Checkout Source Code
+        run: |
+          set -o pipefail
+          git clone --depth 1 https://github.com/AoThen/Haven Haven_temp
+          cd Haven_temp
+          for attempt in 1 2 3; do
+            echo "::group::Submodule init attempt $attempt"
+            if git submodule update --init --recursive --jobs 4; then
+              echo "::endgroup::"
+              break
+            fi
+            echo "::endgroup::"
+            if [ "$attempt" -lt 3 ]; then
+              echo "::warning::Submodule init failed on attempt $attempt; retrying in 15s"
+              sleep 15
+            else
+              echo "::error::Submodule init failed after 3 attempts"
+              exit 1
+            fi
+          done
+          cd ..
+          tar -C Haven_temp --exclude=.git -cf - . | tar -xf - -C .
+          rm -rf Haven_temp
+
+      - name: Setup Toolchain (JDK/SDK/NDK/Go/Rust)
+        uses: ./.github/actions/setup-toolchain
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Decode or generate release keystore
+        id: keystore
+        env:
+          SIGNING_KEY_BASE64: ${{ secrets.SIGNING_KEY_BASE64 }}
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ "${{ steps.signing.outputs.is_repo }}" = "true" ]; then
+            cp -f "${{ steps.signing.outputs.jks_source }}" haven-release.jks
+            echo "Keystore from repo signing choice: ${{ steps.signing.outputs.resolved }}"
+            echo "KEYSTORE_PASSWORD=${{ steps.signing.outputs.jks_password }}" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=${{ steps.signing.outputs.jks_alias }}" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=${{ steps.signing.outputs.jks_password }}" >> "$GITHUB_ENV"
+            echo "generated=false" >> "$GITHUB_OUTPUT"
+          elif [ -n "$SIGNING_KEY_BASE64" ] && [ -n "$KEY_STORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "$SIGNING_KEY_BASE64" | base64 -d > haven-release.jks
+            echo "Keystore decoded from secrets (stable signature)"
+            echo "KEYSTORE_PASSWORD=$KEY_STORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+            echo "generated=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "SIGNING_KEY_BASE64 / KEY_STORE_PASSWORD / KEY_ALIAS / KEY_PASSWORD not fully set - generating a fresh keystore"
+            keytool -genkeypair -v -keystore haven-release.jks \
+              -alias haven -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass havenSelfSign -keypass havenSelfSign \
+              -dname "CN=Haven Self-Build, OU=Self, O=AoThen, C=CN"
+            echo "generated=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build signed APK (arm64 full release)
+        env:
+          KEYSTORE_PASSWORD: ${{ env.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ env.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ env.KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          if [ -z "$KEYSTORE_PASSWORD" ]; then
+            export KEYSTORE_PASSWORD=havenSelfSign
+            export KEY_ALIAS=haven
+            export KEY_PASSWORD=havenSelfSign
+          fi
+          export KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD
+          set -o pipefail
+          ./gradlew :app:assembleArm64FullRelease \
+            -PtargetAbi=arm64 \
+            -PnoLintVital \
+            -PskipWaylandNatives=true \
+            -PskipFfmpegNatives=true \
+            -PskipUml=true \
+            -Pkotlin.compiler.execution.strategy=in-process \
+            -Dorg.gradle.jvmargs=-Xmx4g 2>&1 | tee build-log.txt
+
+      - name: Prepare Artifact
+        run: |
+          mkdir -p ${{ github.workspace }}/OutAPK/
+          find app/build/outputs/apk -name "*.apk" -exec cp {} ${{ github.workspace }}/OutAPK/ \;
+
+      - name: Upload APK To Artifact
+        uses: ./.github/actions/upload-sealed
+        with:
+          name: Haven-arm64-full-release
+          path: ${{ github.workspace }}/OutAPK/*.apk
+          retention-days: 7
+          signing_is_repo: ${{ steps.signing.outputs.is_repo }}
+
+      - name: Upload generated keystore (self-sign fallback only)
+        if: steps.keystore.outputs.generated == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: generated-keystore
+          path: haven-release.jks
+          retention-days: 1
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Haven-build-log
+          path: build-log.txt
+          retention-days: 1
+          if-no-files-found: ignore
+
+  opencode-mobile:
+    name: Build-OpenCode-Mobile
+    if: inputs.project == 'opencode-mobile'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Delete workflow runs
+        uses: Mattraks/delete-workflow-runs@v2
+        with:
+          token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          retain_days: 7
+          keep_minimum_runs: 1
+
+      - name: Resolve Signing
+        id: signing
+        uses: ./.github/actions/resolve-signing
+        with:
+          signing: ${{ env.INPUT_SIGNING }}
+          default_signing: secrets
+
+      - name: Checkout Source Code
+        run: |
+          git clone --depth 1 https://github.com/agogo233/opencode-mobile opencode-mobile
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+
+      - name: Set up Android SDK & NDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+      - name: Install NDK
+        run: |
+          SDKMANAGER=$(command -v sdkmanager || echo "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager")
+          echo "y" | "$SDKMANAGER" --install "ndk;27.1.12297006" --sdk_root="$ANDROID_HOME"
+
+      - name: Export ANDROID_NDK_HOME
+        run: echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.1.12297006" >> $GITHUB_ENV
+
+      - name: Decode Release Keystore
+        env:
+          SIGNING_KEY_BASE64: ${{ secrets.SIGNING_KEY_BASE64 }}
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ "${{ steps.signing.outputs.is_repo }}" = "true" ]; then
+            cp -f "${{ steps.signing.outputs.jks_source }}" ${{ github.workspace }}/release.keystore
+            echo "RELEASE_STORE_FILE=${{ steps.signing.outputs.jks_source }}" >> "$GITHUB_ENV"
+            echo "RELEASE_STORE_PASSWORD=${{ steps.signing.outputs.jks_password }}" >> "$GITHUB_ENV"
+            echo "RELEASE_KEY_ALIAS=${{ steps.signing.outputs.jks_alias }}" >> "$GITHUB_ENV"
+            echo "RELEASE_KEY_PASSWORD=${{ steps.signing.outputs.jks_password }}" >> "$GITHUB_ENV"
+          else
+            echo "$SIGNING_KEY_BASE64" | base64 -d > ${{ github.workspace }}/release.keystore
+            echo "RELEASE_STORE_FILE=${{ github.workspace }}/release.keystore" >> "$GITHUB_ENV"
+            echo "RELEASE_STORE_PASSWORD=$KEY_STORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "RELEASE_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "RELEASE_KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+          fi
+
+      - name: Install Dependencies
+        working-directory: opencode-mobile
+        run: npm ci
+
+      - name: Expo prebuild
+        working-directory: opencode-mobile
+        run: npx expo prebuild --platform android --no-install
+
+      - name: Override package & app name
+        if: inputs.package_name != '' || inputs.app_name != ''
+        working-directory: opencode-mobile
+        env:
+          PKG: ${{ inputs.package_name }}
+          APP: ${{ inputs.app_name }}
+        run: |
+          if [[ -n "$PKG" ]]; then
+            [[ "$PKG" =~ ^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$ ]] || { echo "非法包名: $PKG"; exit 1; }
+            sed -i "s/applicationId '[^']*'/applicationId '$PKG'/" android/app/build.gradle
+            echo "applicationId -> $PKG"
+            grep -n "applicationId" android/app/build.gradle
+            echo "PKG_SUFFIX=_$PKG" >> $GITHUB_ENV
+          fi
+          if [[ -n "$APP" ]]; then
+            if printf '%s' "$APP" | grep -q '[<>&"\\|]'; then echo "显示名含特殊字符: $APP"; exit 1; fi
+            sed -i "s|<string name=\"app_name\">[^<]*</string>|<string name=\"app_name\">$APP</string>|" android/app/src/main/res/values/strings.xml
+            echo "app_name -> $APP"
+            grep -n "app_name" android/app/src/main/res/values/strings.xml
+          fi
+
+      - name: Build Tailscale AAR
+        working-directory: opencode-mobile
+        run: bash scripts/build-tailscale-aar.sh
+
+      - name: Build APK (arm64-v8a, release)
+        working-directory: opencode-mobile/android
+        env:
+          RELEASE_STORE_FILE: ${{ env.RELEASE_STORE_FILE }}
+          RELEASE_STORE_PASSWORD: ${{ env.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ env.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ env.RELEASE_KEY_PASSWORD }}
+        run: |
+          tag=$(git -C .. log -1 --date=format:'%Y%m%d-%H%M' --pretty=format:%cd)
+          echo "TAG=$tag" >> $GITHUB_ENV
+          ./gradlew assembleRelease -PreactNativeArchitectures=arm64-v8a --no-daemon
+
+      - name: Prepare Artifact
+        run: |
+          mkdir -p OutAPK/
+          cp opencode-mobile/android/app/build/outputs/apk/release/app-release.apk "OutAPK/OpenCode-Mobile_${{ env.TAG }}${{ env.PKG_SUFFIX }}_arm64-v8a.apk"
+          ls -la OutAPK/
+
+      - name: Upload APK To Artifact
+        uses: ./.github/actions/upload-sealed
+        with:
+          name: OpenCode-Mobile_${{ env.TAG }}${{ env.PKG_SUFFIX }}
+          path: OutAPK/*.apk
+          retention-days: 7
+          signing_is_repo: ${{ steps.signing.outputs.is_repo }}
+
+  tailscale:
+    name: Build-tailscale
+    if: inputs.project == 'tailscale'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Delete workflow runs
+        uses: Mattraks/delete-workflow-runs@v2
+        with:
+          token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          retain_days: 7
+          keep_minimum_runs: 1
+
+      - name: Resolve Signing
+        id: signing
+        uses: ./.github/actions/resolve-signing
+        with:
+          signing: ${{ env.INPUT_SIGNING }}
+          default_signing: secrets
+
+      - name: Checkout Source Code
+        run: |
+            git clone --depth 1 https://github.com/AoThen/tailscale-android tailscale-android
+            mv -f tailscale-android/* ./
+            rm -rf tailscale-android
+
+      - uses: actions/setup-go@0aaccfd150d50ccaeb58ebd88d36e91967a5f35b # v5.4.0
+        with:
+          go-version-file: "go.mod"
+      - name: Switch to Java 17 # Note: 17 is pre-installed on ubuntu-latest
+        uses: actions/setup-java@3a4f6e1af504cf6a31855fa899c6aa5355ba6c12 # v4.7.0
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      # Clean should essentially be a no-op, but make sure that it works.
+      - name: Clean
+        run: make clean
+
+      - name: Decode Keystore
+        env:
+          SIGNING_KEY_BASE64: ${{ secrets.SIGNING_KEY_BASE64 }}
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ "${{ steps.signing.outputs.is_repo }}" = "true" ]; then
+            cp -f "${{ steps.signing.outputs.jks_source }}" kt.jksx
+            echo "SIGN_STORE_PASSWORD=${{ steps.signing.outputs.jks_password }}" >> "$GITHUB_ENV"
+            echo "SIGN_KEY_ALIAS=${{ steps.signing.outputs.jks_alias }}" >> "$GITHUB_ENV"
+            echo "SIGN_KEY_PASSWORD=${{ steps.signing.outputs.jks_password }}" >> "$GITHUB_ENV"
+            echo "JKS_PASSWORD=${{ steps.signing.outputs.jks_password }}" >> "$GITHUB_ENV"
+            echo "JKS_PASSWORD_File=" >> "$GITHUB_ENV"
+          else
+            echo "$SIGNING_KEY_BASE64" | base64 -d > kt.jksx
+            echo "${{ secrets.KEY_PASSWORD }}" > kd.txt
+            chmod 600 kd.txt
+            echo "SIGN_STORE_PASSWORD=$KEY_STORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "SIGN_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "SIGN_KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+            echo "JKS_PASSWORD=TVBoxOSC" >> "$GITHUB_ENV"
+            echo "JKS_PASSWORD_File=kd.txt" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build APKs
+        run: make release-apk-arm64-v8a-apksigner
+        env:
+          SIGN_STORE_FILE: kt.jksx
+          SIGN_STORE_PASSWORD: ${{ env.SIGN_STORE_PASSWORD }}
+          SIGN_KEY_ALIAS: ${{ env.SIGN_KEY_ALIAS }}
+          SIGN_KEY_PASSWORD: ${{ env.SIGN_KEY_PASSWORD }}
+          JKS_PATH: kt.jksx
+          JKS_PASSWORD: ${{ env.JKS_PASSWORD }}
+          JKS_PASSWORD_File: ${{ env.JKS_PASSWORD_File }}
+
+      - name: Prepare App
+        run: |
+          mkdir -p ${{ github.workspace }}/TVBox/
+          find . -name "tailscale-release-arm64-v8a.apk" -exec mv {} ${{ github.workspace }}/TVBox/ \;
+
+      - name: Upload App To Artifact
+        uses: ./.github/actions/upload-sealed
+        with:
+          retention-days: 7
+          name: tailscale-android
+          path: ${{ github.workspace }}/TVBox/*.apk
+          signing_is_repo: ${{ steps.signing.outputs.is_repo }}

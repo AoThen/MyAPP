@@ -1,0 +1,102 @@
+name: 'Upload Sealed Artifact'
+description: >-
+  上传最终构建产物：签名来自 secrets 时（signing_is_repo != true），
+  将产物 7z 加密打包（密码取 secrets.APK_PASSWORD）后上传；
+  使用仓库 jks（signing_is_repo = true）时原样直传。
+  限制：路径 glob 不支持 ** 递归与含空格文件名。
+
+inputs:
+  name:
+    description: '产物 artifact 名称'
+    required: true
+  path:
+    description: '最终产物路径（相对或绝对路径，支持 glob，可每行一个）'
+    required: true
+  retention-days:
+    description: 'artifact 保留天数'
+    required: false
+    default: '7'
+  signing_is_repo:
+    description: 'steps.signing.outputs.is_repo：true=仓库 jks 签名（直传），其他=secrets 签名（加密打包）'
+    required: false
+    default: 'false'
+  if-no-files-found:
+    description: '上传参数 if-no-files-found（warn|error|ignore）'
+    required: false
+    default: 'warn'
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve Upload Target
+      id: resolve
+      shell: bash
+      env:
+        APK_PASSWORD: ${{ secrets.APK_PASSWORD }}
+        IN_NAME: ${{ inputs.name }}
+        IN_PATH: ${{ inputs.path }}
+        IN_RETENTION: ${{ inputs.retention-days }}
+        IN_IFNOFILES: ${{ inputs.if-no-files-found }}
+        IN_IS_REPO: ${{ inputs.signing_is_repo }}
+      run: |
+        set -euo pipefail
+        name="$IN_NAME"
+        echo "upload_name=$name" >> "$GITHUB_OUTPUT"
+        echo "upload_retention=$IN_RETENTION" >> "$GITHUB_OUTPUT"
+        echo "upload_ifno_files_found=$IN_IFNOFILES" >> "$GITHUB_OUTPUT"
+        if [ "$IN_IS_REPO" = "true" ]; then
+          {
+            echo "upload_path<<EOF_UPLOAD_PATH"
+            printf '%s\n' "$IN_PATH"
+            echo "EOF_UPLOAD_PATH"
+          } >> "$GITHUB_OUTPUT"
+          echo "仓库 jks 签名，产物直传"
+          exit 0
+        fi
+        if [ -z "$APK_PASSWORD" ]; then
+          echo "::error::secrets.APK_PASSWORD 未配置，无法加密打包"
+          exit 1
+        fi
+        if ! command -v 7z >/dev/null 2>&1; then
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq p7zip-full
+        fi
+        files=()
+        while IFS= read -r p; do
+          if [ -n "$p" ]; then
+            for f in $p; do
+              if [ -e "$f" ]; then
+                files+=("$f")
+              fi
+            done
+          fi
+        done < <(printf '%s\n' "$IN_PATH")
+        if [ ${#files[@]} -eq 0 ]; then
+          case "$IN_IFNOFILES" in
+            error)
+              echo "::error::未找到产物文件: $IN_PATH"
+              exit 1
+              ;;
+            *)
+              echo "::warning::未找到产物文件: $IN_PATH"
+              echo "upload_path=" >> "$GITHUB_OUTPUT"
+              exit 0
+              ;;
+          esac
+        fi
+        rels=()
+        for f in "${files[@]}"; do
+          rels+=("${f#"$GITHUB_WORKSPACE"/}")
+        done
+        out="${name}-encrypted.zip"
+        printf '%s\n' "$APK_PASSWORD" | 7z a -p -mhe=on -tzip "$out" "${rels[@]}" >/dev/null
+        echo "upload_path=$out" >> "$GITHUB_OUTPUT"
+        echo "secrets 签名，已加密打包: $out (${#files[@]} 个文件)"
+
+    - name: Upload Artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ steps.resolve.outputs.upload_name }}
+        path: ${{ steps.resolve.outputs.upload_path }}
+        retention-days: ${{ steps.resolve.outputs.upload_retention }}
+        if-no-files-found: ${{ steps.resolve.outputs.upload_ifno_files_found }}

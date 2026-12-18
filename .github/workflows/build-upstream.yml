@@ -1,0 +1,629 @@
+name: Build-Upstream
+
+on:
+  workflow_dispatch:
+    inputs:
+      project:
+        description: '选择要构建的项目'
+        required: true
+        default: legado
+        type: choice
+        options:
+          - legado
+          - median
+          - typefree
+          - oss-document-scanner
+      signing:
+        description: '签名选择（auto=按项目现状）'
+        required: true
+        default: auto
+        type: choice
+        options:
+          - auto
+          - secrets
+          - legado
+          - tvboxosc
+      build_type:
+        description: 'median 构建类型（仅 median 生效；main=主分支 Release；tailnet=Tailnet Release）'
+        required: false
+        default: main
+        type: choice
+        options:
+          - main
+          - tailnet
+
+permissions:
+  contents: read
+  actions: write
+
+env:
+  INPUT_BUILD_TYPE: ${{ inputs.build_type }}
+  INPUT_SIGNING: ${{ inputs.signing }}
+
+jobs:
+  legado:
+    name: Build-Legado
+    if: inputs.project == 'legado'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Delete workflow runs
+        uses: Mattraks/delete-workflow-runs@v2
+        with:
+          token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          retain_days: 7
+          keep_minimum_runs: 1
+
+      - name: Resolve Signing
+        id: signing
+        uses: ./.github/actions/resolve-signing
+        with:
+          signing: ${{ env.INPUT_SIGNING }}
+          default_signing: legado
+
+      - name: Check New Commit
+        run: |
+          upStream=https://github.com/AoThen/legado
+          echo "upStream=$upStream" >> $GITHUB_ENV
+          commit=$(curl -sL $upStream/commits/master |grep -o '/AoThen/legado/commit/[a-z0-9]\+' |head -1 | cut -d\/ -f5)
+          if [[ -z "${commit}" ]]; then
+            commit=$(curl -s "https://api.github.com/repos/AoThen/legado/commits/master?per_page=1" | jq -r '.sha' )
+          fi
+          if ! git log --oneline |grep -q "$commit"; then
+            echo "commit=$commit" >> $GITHUB_ENV
+            echo "commitS=${commit:0:7}" >> $GITHUB_ENV
+          fi
+
+      - name: Checkout Source Code and Zip
+        if: ${{ env.commit }}
+        run: |
+          git clone ${{ env.upStream }} Build_legado_master
+          cd Build_legado_master
+          git checkout ${{ env.commit }}
+          echo "tag=$(git log --date=format:'%Y%m%d-%H%M' --pretty=format:%cd ${{ env.commitS }} -1)" >> $GITHUB_ENV
+
+      - name: Release Apk Sign
+        if: ${{ env.commit }}
+        working-directory: Build_legado_master
+        run: |
+          if [ "${{ steps.signing.outputs.is_repo }}" != "true" ]; then
+            echo "::error::legado 项目不支持 secrets 签名，请选择 auto/legado/tvboxosc"
+            exit 1
+          fi
+          cp -f "${{ steps.signing.outputs.jks_source }}" app/legado.jks
+          sed -i '$a\RELEASE_STORE_FILE=./legado.jks'                      ./gradle.properties
+          sed -i '$a\RELEASE_KEY_ALIAS=${{ steps.signing.outputs.jks_alias }}'      ./gradle.properties
+          sed -i '$a\RELEASE_STORE_PASSWORD=${{ steps.signing.outputs.jks_password }}' ./gradle.properties
+          sed -i '$a\RELEASE_KEY_PASSWORD=${{ steps.signing.outputs.jks_password }}'   ./gradle.properties
+
+      - name: Customization
+        if: ${{ env.commit }}
+        working-directory: Build_legado_master
+        run: |
+          echo "统一版本号"
+          sed "/def version/c def version = \"${{ env.tag }}\"" app/build.gradle  -i
+          echo "清空18PlusList.txt"
+          echo "" > app/src/main/assets/18PlusList.txt
+
+      - name: Set up JDK 17
+        if: ${{ env.commit }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: 17
+      - name: Setup Gradle
+        if: ${{ env.commit }}
+        uses: gradle/actions/setup-gradle@v4
+      - name: Build Release With Gradle
+        if: ${{ env.commit }}
+        working-directory: Build_legado_master
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleAppRelease --build-cache --parallel --warning-mode all
+      - name: Prepare App
+        if: ${{ env.commit }}
+        working-directory: Build_legado_master
+        run: |
+          rm -rf apk/
+          mkdir -p apk/
+          i=1
+          for file in `find ~ -name "*.apk" -print`; do
+            echo "i = $i, file name is $file"
+            mv "$file" apk/legado_AoThen_${{ env.tag }}_$i_Release.apk
+            i=$((i + 1))
+          done
+
+      - name: Upload App To Artifact
+        uses: ./.github/actions/upload-sealed
+        if: ${{ env.commit }}
+        with:
+          retention-days: 7
+          name: AoThen_legado_master_${{ env.tag }}
+          path: |
+            Build_legado_master/apk/*
+          signing_is_repo: ${{ steps.signing.outputs.is_repo }}
+
+  median:
+    name: Build-Median
+    if: inputs.project == 'median'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Delete workflow runs
+        uses: Mattraks/delete-workflow-runs@v2
+        with:
+          token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          retain_days: 7
+          keep_minimum_runs: 1
+
+      - name: Resolve Signing
+        id: signing
+        uses: ./.github/actions/resolve-signing
+        with:
+          signing: ${{ env.INPUT_SIGNING }}
+          default_signing: legado
+
+      - name: Resolve Build
+        run: |
+          buildType="${INPUT_BUILD_TYPE:-main}"
+          case "$buildType" in
+            main)
+              branch=main
+              kind=release
+              ;;
+            tailnet)
+              branch=feat/tailnet-integration
+              kind=tailnet
+              ;;
+            *)
+              echo "::error::未知构建类型，请选择 main 或 tailnet"
+              exit 1
+              ;;
+          esac
+          if [[ ! "$branch" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; then
+            echo "::error::非法分支名，请使用字母、数字及 . _ / -"
+            exit 1
+          fi
+          echo "BRANCH_NAME=$branch" >> "$GITHUB_ENV"
+          echo "BRANCH_SAFE=${branch//\//_}" >> "$GITHUB_ENV"
+          echo "BUILD_KIND=$kind" >> "$GITHUB_ENV"
+
+      - name: Check New Commit
+        run: |
+          upStream=https://github.com/agogo233/Median
+          echo "upStream=$upStream" >> "$GITHUB_ENV"
+          commit=$(curl -sL "$upStream/commits/$BRANCH_NAME" |grep -o '/agogo233/Median/commit/[a-z0-9]\+' |head -1 | cut -d\/ -f5 || true)
+          if [[ -z "${commit}" ]]; then
+            commit=$(curl -s "https://api.github.com/repos/agogo233/Median/commits/$BRANCH_NAME?per_page=1" | jq -r '.sha' )
+          fi
+          if [[ ! "${commit}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::无法解析分支 $BRANCH_NAME 的最新提交"
+            exit 1
+          fi
+          if ! git log --oneline |grep -q "$commit"; then
+            echo "commit=$commit" >> "$GITHUB_ENV"
+            echo "commitS=${commit:0:7}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Checkout Source Code
+        if: ${{ env.commit }}
+        run: |
+          git clone "${{ env.upStream }}" "Build_Median_${{ env.BRANCH_SAFE }}"
+          cd "Build_Median_${{ env.BRANCH_SAFE }}"
+          git checkout ${{ env.commit }}
+          echo "tag=$(git log --date=format:'%Y%m%d-%H%M' --pretty=format:%cd ${{ env.commitS }} -1)" >> "$GITHUB_ENV"
+
+      - name: Release Apk Sign
+        if: ${{ env.commit }}
+        working-directory: Build_Median_${{ env.BRANCH_SAFE }}
+        run: |
+          if [ "${{ steps.signing.outputs.is_repo }}" != "true" ]; then
+            echo "::error::median 项目不支持 secrets 签名，请选择 auto/legado/tvboxosc"
+            exit 1
+          fi
+          cp -f "${{ steps.signing.outputs.jks_source }}" keystore.jks
+          test -f keystore.jks
+          {
+            echo "MEDIAN_KEYSTORE=$PWD/keystore.jks"
+            echo "MEDIAN_STOREPASS=${{ steps.signing.outputs.jks_password }}"
+            echo "MEDIAN_KEY_ALIAS=${{ steps.signing.outputs.jks_alias }}"
+            echo "MEDIAN_KEYPASS=${{ steps.signing.outputs.jks_password }}"
+          } >> "$GITHUB_ENV"
+
+      - name: Set up JDK 17
+        if: ${{ env.commit }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: 17
+
+      - name: Accept Android SDK licenses & ensure components
+        if: ${{ env.commit }}
+        working-directory: Build_Median_${{ env.BRANCH_SAFE }}
+        run: |
+          set -euo pipefail
+          if [ -n "${ANDROID_HOME:-}" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+              "platform-tools" \
+              "platforms;android-36" \
+              "build-tools;35.0.0" > /dev/null
+          else
+            echo "::warning::Android SDK cmdline-tools not found; relying on preinstalled SDK."
+          fi
+
+      - name: Set up Go
+        if: ${{ env.commit && env.BUILD_KIND == 'tailnet' }}
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: Build_Median_${{ env.BRANCH_SAFE }}/tailnet/tsnet-android/go/go.mod
+          cache: true
+          cache-dependency-path: Build_Median_${{ env.BRANCH_SAFE }}/tailnet/tsnet-android/go/go.sum
+
+      - name: Install NDK for Tailnet AAR
+        if: ${{ env.commit && env.BUILD_KIND == 'tailnet' }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ANDROID_HOME:-}" ] || [ ! -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+            echo "::error::Android SDK cmdline-tools not found; cannot install NDK."
+            exit 1
+          fi
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;28.0.13004108" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.0.13004108" >> "$GITHUB_ENV"
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Build Tailnet AAR
+        if: ${{ env.commit && env.BUILD_KIND == 'tailnet' }}
+        working-directory: Build_Median_${{ env.BRANCH_SAFE }}/tailnet/tsnet-android
+        run: make aar-release
+
+      - name: Setup Gradle
+        if: ${{ env.commit }}
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+
+      - name: Build Release With Gradle
+        if: ${{ env.commit }}
+        working-directory: Build_Median_${{ env.BRANCH_SAFE }}
+        run: |
+          chmod +x gradlew
+          gradle --version
+          if [ "$BUILD_KIND" = "tailnet" ]; then
+            ./gradlew assembleRelease -x lintVitalRelease -x lintRelease --build-cache --no-daemon --max-workers=2 --warning-mode all \
+              -PmedianTailnet=true \
+              -PmedianTailnetAar=tailnet/tsnet-android/out/tsnetbridge-release.aar
+          else
+            ./gradlew assembleRelease -x lintVitalRelease -x lintRelease --build-cache --no-daemon --max-workers=2 --warning-mode all
+          fi
+
+      - name: Prepare App
+        if: ${{ env.commit }}
+        working-directory: Build_Median_${{ env.BRANCH_SAFE }}
+        run: |
+          set -euo pipefail
+          test -d app/build/outputs/apk/release
+          rm -rf apk/
+          mkdir -p apk/
+          i=1
+          for file in `find app/build/outputs/apk/release -name "*.apk" -print`; do
+            echo "i = $i, file name is $file"
+            mv "$file" apk/Median_agogo233_${{ env.tag }}_${{ env.commitS }}_${i}_Release.apk
+            i=$((i + 1))
+          done
+
+      - name: Upload App To Artifact
+        uses: ./.github/actions/upload-sealed
+        if: ${{ env.commit }}
+        with:
+          retention-days: 7
+          if-no-files-found: error
+          name: agogo233_Median_${{ env.BRANCH_SAFE }}_${{ env.tag }}
+          path: |
+            Build_Median_${{ env.BRANCH_SAFE }}/apk/*
+          signing_is_repo: ${{ steps.signing.outputs.is_repo }}
+
+  typefree:
+    name: Build-TypeFree
+    if: inputs.project == 'typefree'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Delete workflow runs
+        uses: Mattraks/delete-workflow-runs@v2
+        with:
+          token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          retain_days: 7
+          keep_minimum_runs: 1
+
+      - name: Resolve Signing
+        id: signing
+        uses: ./.github/actions/resolve-signing
+        with:
+          signing: ${{ env.INPUT_SIGNING }}
+          default_signing: legado
+
+      - name: Check New Commit
+        run: |
+          upStream=https://github.com/agogo233/TypeFree
+          echo "upStream=$upStream" >> $GITHUB_ENV
+          commit=$(curl -sL $upStream/commits/main |grep -o '/agogo233/TypeFree/commit/[a-z0-9]\+' |head -1 | cut -d\/ -f5)
+          if [[ -z "${commit}" ]]; then
+            commit=$(curl -s "https://api.github.com/repos/agogo233/TypeFree/commits/main?per_page=1" | jq -r '.sha' )
+          fi
+          if ! git log --oneline |grep -q "$commit"; then
+            echo "commit=$commit" >> $GITHUB_ENV
+            echo "commitS=${commit:0:7}" >> $GITHUB_ENV
+          fi
+
+      - name: Checkout Source Code
+        if: ${{ env.commit }}
+        run: |
+          git clone ${{ env.upStream }} Build_TypeFree_main
+          cd Build_TypeFree_main
+          git checkout ${{ env.commit }}
+          echo "tag=$(git log --date=format:'%Y%m%d-%H%M' --pretty=format:%cd ${{ env.commitS }} -1)" >> $GITHUB_ENV
+
+      - name: Release Apk Sign
+        if: ${{ env.commit }}
+        working-directory: Build_TypeFree_main
+        env:
+          SIGNING_KEY_BASE64: ${{ secrets.SIGNING_KEY_BASE64 }}
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ "${{ steps.signing.outputs.is_repo }}" = "true" ]; then
+            cp -f "${{ steps.signing.outputs.jks_source }}" keystore.jks
+            {
+              echo "storeFile=./keystore.jks"
+              echo "storePassword=${{ steps.signing.outputs.jks_password }}"
+              echo "keyAlias=${{ steps.signing.outputs.jks_alias }}"
+              echo "keyPassword=${{ steps.signing.outputs.jks_password }}"
+            } > keystore.properties
+          else
+            for v in SIGNING_KEY_BASE64 KEY_STORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+              if [ -z "${!v}" ]; then
+                echo "::error::未配置 secrets.$v"
+                exit 1
+              fi
+            done
+            echo "$SIGNING_KEY_BASE64" | base64 -d > keystore.jks
+            {
+              echo "storeFile=./keystore.jks"
+              echo "storePassword=$KEY_STORE_PASSWORD"
+              echo "keyAlias=$KEY_ALIAS"
+              echo "keyPassword=$KEY_PASSWORD"
+            } > keystore.properties
+          fi
+          test -s keystore.jks
+
+      - name: Set up JDK 17
+        if: ${{ env.commit }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: 17
+
+      - name: Accept Android SDK licenses & ensure components
+        if: ${{ env.commit }}
+        working-directory: Build_TypeFree_main
+        run: |
+          set -euo pipefail
+          if [ -n "${ANDROID_HOME:-}" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+              "platform-tools" \
+              "platforms;android-35" \
+              "build-tools;35.0.0" \
+              "ndk;28.0.13004108" > /dev/null
+          else
+            echo "::warning::Android SDK cmdline-tools not found; relying on preinstalled SDK."
+          fi
+
+      - name: Fetch upstream librime dependencies
+        if: ${{ env.commit }}
+        working-directory: Build_TypeFree_main
+        run: bash rime/src/main/cpp/fetch_librime_deps.sh
+
+      - name: Fetch offline AI dependencies
+        if: ${{ env.commit }}
+        working-directory: Build_TypeFree_main
+        run: bash scripts/fetch_offline_deps.sh
+
+      - name: Setup Gradle
+        if: ${{ env.commit }}
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build Release With Gradle
+        if: ${{ env.commit }}
+        working-directory: Build_TypeFree_main
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleStandardRelease --build-cache --no-daemon --max-workers=2 --warning-mode all
+
+      - name: Prepare App
+        if: ${{ env.commit }}
+        working-directory: Build_TypeFree_main
+        run: |
+          set -euo pipefail
+          test -d app/build/outputs/apk/standard/release
+          rm -rf apk/
+          mkdir -p apk/
+          i=1
+          for file in `find app/build/outputs/apk/standard/release -name "*.apk" -print`; do
+            echo "i = $i, file name is $file"
+            mv "$file" apk/TypeFree_agogo233_${{ env.tag }}_${{ env.commitS }}_${i}_Release.apk
+            i=$((i + 1))
+          done
+
+      - name: Upload App To Artifact
+        uses: ./.github/actions/upload-sealed
+        if: ${{ env.commit }}
+        with:
+          retention-days: 7
+          if-no-files-found: error
+          name: agogo233_TypeFree_main_${{ env.tag }}
+          path: |
+            Build_TypeFree_main/apk/*
+          signing_is_repo: ${{ steps.signing.outputs.is_repo }}
+
+  oss-document-scanner:
+    name: Build-OSS-DocumentScanner
+    if: inputs.project == 'oss-document-scanner'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Delete workflow runs
+        uses: Mattraks/delete-workflow-runs@v2
+        with:
+          token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          retain_days: 7
+          keep_minimum_runs: 1
+
+      - name: Resolve Signing
+        id: signing
+        uses: ./.github/actions/resolve-signing
+        with:
+          signing: ${{ env.INPUT_SIGNING }}
+          default_signing: secrets
+
+      - name: Check New Commit
+        run: |
+          upStream=https://github.com/AoThen/OSS-DocumentScanner
+          echo "upStream=$upStream" >> $GITHUB_ENV
+          commit=$(curl -sL $upStream/commits/main |grep -o '/AoThen/OSS-DocumentScanner/commit/[a-z0-9]\+' |head -1 | cut -d\/ -f5)
+          if [[ -z "${commit}" ]]; then
+            commit=$(curl -s "https://api.github.com/repos/AoThen/OSS-DocumentScanner/commits/main?per_page=1" | jq -r '.sha' )
+          fi
+          if ! git log --oneline |grep -q "$commit"; then
+            echo "commit=$commit" >> $GITHUB_ENV
+            echo "commitS=${commit:0:7}" >> $GITHUB_ENV
+          fi
+
+      - name: Checkout Source Code and Submodules
+        if: ${{ env.commit }}
+        run: |
+          git clone --recurse-submodules --depth 1 ${{ env.upStream }} Build_OSS-DocumentScanner_main
+          cd Build_OSS-DocumentScanner_main
+          echo "tag=$(git log --date=format:'%Y%m%d-%H%M' --pretty=format:%cd ${{ env.commitS }} -1)" >> $GITHUB_ENV
+
+      - name: Download 3rd Party Libraries
+        if: ${{ env.commit }}
+        working-directory: Build_OSS-DocumentScanner_main
+        run: |
+          curl -L -o android.zip https://github.com/ossappscollective/OSS-DocumentScanner/releases/download/dev_resources/android.zip
+          unzip -q android.zip -d .
+          rm -f android.zip
+
+      - name: Setup Signing Keystore
+        if: ${{ env.commit }}
+        working-directory: Build_OSS-DocumentScanner_main
+        env:
+          SIGNING_KEY_BASE64: ${{ secrets.SIGNING_KEY_BASE64 }}
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ "${{ steps.signing.outputs.is_repo }}" = "true" ]; then
+            cp -f "${{ steps.signing.outputs.jks_source }}" kt.jksx
+            echo "KEYSTORE_PATH=$(pwd)/kt.jksx" >> $GITHUB_ENV
+            echo "KEYSTORE_PASSWORD=${{ steps.signing.outputs.jks_password }}" >> $GITHUB_ENV
+            echo "KEYSTORE_ALIAS=${{ steps.signing.outputs.jks_alias }}" >> $GITHUB_ENV
+            echo "KEYSTORE_ALIAS_PASSWORD=${{ steps.signing.outputs.jks_password }}" >> $GITHUB_ENV
+          else
+            echo "$SIGNING_KEY_BASE64" | base64 -d > kt.jksx
+            echo "KEYSTORE_PATH=$(pwd)/kt.jksx" >> $GITHUB_ENV
+            echo "KEYSTORE_PASSWORD=$KEY_STORE_PASSWORD" >> $GITHUB_ENV
+            echo "KEYSTORE_ALIAS=$KEY_ALIAS" >> $GITHUB_ENV
+            echo "KEYSTORE_ALIAS_PASSWORD=$KEY_PASSWORD" >> $GITHUB_ENV
+          fi
+
+      - name: Set up Node.js
+        if: ${{ env.commit }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Set up JDK 17
+        if: ${{ env.commit }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: 17
+
+      - name: Set up Android SDK
+        if: ${{ env.commit }}
+        uses: android-actions/setup-android@v3
+
+      - name: Install NativeScript CLI
+        if: ${{ env.commit }}
+        run: |
+          npm i -g @akylas/nativescript-cli cross-var --ignore-scripts --legacy-peer-deps
+          ns package-manager set yarn2
+          ns usage-reporting disable
+          ns error-reporting disable
+
+      - name: Install Dependencies
+        if: ${{ env.commit }}
+        working-directory: Build_OSS-DocumentScanner_main
+        run: |
+          corepack enable
+          YARN_ENABLE_IMMUTABLE_INSTALLS=false yarn install
+
+      - name: Build arm64-v8a APK
+        if: ${{ env.commit }}
+        working-directory: Build_OSS-DocumentScanner_main
+        env:
+          KEYSTORE_PATH: ${{ env.KEYSTORE_PATH }}
+          KEYSTORE_PASSWORD: ${{ env.KEYSTORE_PASSWORD }}
+          KEYSTORE_ALIAS: ${{ env.KEYSTORE_ALIAS }}
+          KEYSTORE_ALIAS_PASSWORD: ${{ env.KEYSTORE_ALIAS_PASSWORD }}
+          APP_ID: com.akylas.documentscanner
+          APP_BUILD_PATH: build/documentscanner
+          APP_RESOURCES: App_Resources/documentscanner
+        run: |
+          npm run build.android.production.fdroid
+
+      - name: Prepare App
+        if: ${{ env.commit }}
+        working-directory: Build_OSS-DocumentScanner_main
+        run: |
+          rm -rf apk/
+          mkdir -p apk/
+          for file in `find build/documentscanner/android -name "*arm64-v8a*.apk" -print`; do
+            mv "$file" apk/DocumentScanner_${{ env.tag }}_arm64-v8a.apk
+          done
+          ls -la apk/
+
+      - name: Upload App To Artifact
+        uses: ./.github/actions/upload-sealed
+        if: ${{ env.commit }}
+        with:
+          retention-days: 7
+          name: AoThen_OSS-DocumentScanner_main_${{ env.tag }}
+          path: |
+            Build_OSS-DocumentScanner_main/apk/*
+          signing_is_repo: ${{ steps.signing.outputs.is_repo }}

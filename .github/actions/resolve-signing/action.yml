@@ -1,0 +1,71 @@
+name: 'Resolve APK Signing'
+description: >-
+  解析签名选择（auto/secrets/legado/tvboxosc）为具体凭据。
+  legado = 仓库 legado.jks（alias: legado）；tvboxosc = 仓库 TVBoxOSC.jks（alias: TVBoxOSC）；
+  secrets = 使用仓库 secrets（is_repo=false，由调用方走原逻辑）；auto = 使用 default_signing。
+inputs:
+  signing:
+    description: '签名选择: auto|secrets|legado|tvboxosc'
+    required: false
+    default: 'auto'
+  default_signing:
+    description: 'signing=auto 时使用的项目默认签名: secrets|legado|tvboxosc'
+    required: false
+    default: 'secrets'
+outputs:
+  resolved:
+    description: '实际解析出的签名: secrets|legado|tvboxosc'
+    value: ${{ steps.resolve.outputs.resolved }}
+  jks_source:
+    description: '仓库 jks 绝对路径（secrets 时为空）'
+    value: ${{ steps.resolve.outputs.jks_source }}
+  jks_alias:
+    description: '签名别名（secrets 时为空）'
+    value: ${{ steps.resolve.outputs.jks_alias }}
+  jks_password:
+    description: '签名密码（secrets 时为空）'
+    value: ${{ steps.resolve.outputs.jks_password }}
+  is_repo:
+    description: 'true=使用仓库 jks；false=使用 secrets'
+    value: ${{ steps.resolve.outputs.is_repo }}
+
+runs:
+  using: composite
+  steps:
+    - id: resolve
+      shell: bash
+      run: |
+        signing="${{ inputs.signing }}"
+        default_signing="${{ inputs.default_signing }}"
+        case "$signing" in
+          auto) signing="$default_signing" ;;
+          legado|tvboxosc|secrets) ;;
+          *)
+            echo "::warning::未知签名选择 '$signing'，回退为默认 $default_signing"
+            signing="$default_signing"
+            ;;
+        esac
+        case "$signing" in
+          legado)
+            echo "resolved=legado" >> "$GITHUB_OUTPUT"
+            echo "jks_source=$GITHUB_WORKSPACE/.github/workflows/legado.jks" >> "$GITHUB_OUTPUT"
+            echo "jks_alias=legado" >> "$GITHUB_OUTPUT"
+            echo "jks_password=gedoor_legado" >> "$GITHUB_OUTPUT"
+            echo "is_repo=true" >> "$GITHUB_OUTPUT"
+            ;;
+          tvboxosc)
+            echo "resolved=tvboxosc" >> "$GITHUB_OUTPUT"
+            echo "jks_source=$GITHUB_WORKSPACE/.github/workflows/TVBoxOSC.jks" >> "$GITHUB_OUTPUT"
+            echo "jks_alias=TVBoxOSC" >> "$GITHUB_OUTPUT"
+            echo "jks_password=TVBoxOSC" >> "$GITHUB_OUTPUT"
+            echo "is_repo=true" >> "$GITHUB_OUTPUT"
+            ;;
+          *)
+            echo "resolved=secrets" >> "$GITHUB_OUTPUT"
+            echo "jks_source=" >> "$GITHUB_OUTPUT"
+            echo "jks_alias=" >> "$GITHUB_OUTPUT"
+            echo "jks_password=" >> "$GITHUB_OUTPUT"
+            echo "is_repo=false" >> "$GITHUB_OUTPUT"
+            ;;
+        esac
+        echo "签名解析结果: $signing"

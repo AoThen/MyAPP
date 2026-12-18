@@ -1,0 +1,78 @@
+name: 'Setup Toolchain'
+description: 'JDK / Android SDK & NDK / Go / Rust 一键安装（Haven 等特殊构建复用）'
+inputs:
+  java-version:
+    description: 'JDK 版本'
+    required: false
+    default: '17'
+  sdk-platform:
+    description: 'Android platform 版本，留空跳过 SDK 组件安装'
+    required: false
+    default: 'android-35'
+  sdk-build-tools:
+    description: 'Android build-tools 版本'
+    required: false
+    default: '35.0.0'
+  ndk-version:
+    description: 'NDK 版本，留空跳过 NDK 安装'
+    required: false
+    default: '28.0.13004108'
+  go:
+    description: '是否安装 Go（stable）'
+    required: false
+    default: 'true'
+  rust:
+    description: '是否安装 Rust（stable）'
+    required: false
+    default: 'true'
+
+runs:
+  using: composite
+  steps:
+    - name: Set up JDK
+      uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: ${{ inputs.java-version }}
+
+    - name: Accept Android SDK licenses & ensure components
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ -n "${ANDROID_HOME:-}" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          if [ -n "${{ inputs.sdk-platform }}" ]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+              "platform-tools" \
+              "platforms;${{ inputs.sdk-platform }}" \
+              "build-tools;${{ inputs.sdk-build-tools }}" > /dev/null
+          else
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+              "platform-tools" \
+              "build-tools;${{ inputs.sdk-build-tools }}" > /dev/null
+          fi
+          if [ -n "${{ inputs.ndk-version }}" ]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;${{ inputs.ndk-version }}" > /dev/null
+            echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${{ inputs.ndk-version }}" >> "$GITHUB_ENV"
+          fi
+        else
+          echo "::warning::Android SDK cmdline-tools not found; relying on preinstalled SDK."
+        fi
+
+    - name: Set up Go
+      if: inputs.go == 'true'
+      uses: actions/setup-go@v5
+      with:
+        go-version: stable
+
+    - name: Set up Rust
+      if: inputs.rust == 'true'
+      shell: bash
+      run: |
+        if command -v rustup >/dev/null 2>&1; then
+          rustup update stable || true
+        else
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+        fi
+        rustc --version || true

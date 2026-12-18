@@ -1,0 +1,767 @@
+name: Build-Gradle
+
+on:
+  workflow_dispatch:
+    inputs:
+      project:
+        description: '选择要构建的项目'
+        required: true
+        default: aegis
+        type: choice
+        options:
+          - aegis
+          - gallery
+          - keepassdx
+          - material-files
+          - thunderbird
+          - nekobox
+          - wakeonlan
+          - proxmox
+      signing:
+        description: '签名选择（auto=按项目现状）'
+        required: true
+        default: auto
+        type: choice
+        options:
+          - auto
+          - secrets
+          - legado
+          - tvboxosc
+
+permissions:
+  contents: read
+  actions: write
+
+env:
+  INPUT_SIGNING: ${{ inputs.signing }}
+
+jobs:
+  aegis:
+    name: Build-Aegis
+    if: inputs.project == 'aegis'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Delete workflow runs
+        uses: Mattraks/delete-workflow-runs@v2
+        with:
+          token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          retain_days: 7
+          keep_minimum_runs: 1
+
+      - name: Resolve Signing
+        id: signing
+        uses: ./.github/actions/resolve-signing
+        with:
+          signing: ${{ env.INPUT_SIGNING }}
+          default_signing: secrets
+
+      - name: Checkout Source Code
+        run: |
+            git clone  --depth 1 https://github.com/AoThen/Aegis Aegis_temp
+            mv -f Aegis_temp/* ./
+            rm -rf Aegis_temp
+
+      - name: Validate Gradle wrapper
+        uses: gradle/wrapper-validation-action@699bb18358f12c5b78b37bb0111d3a0e2276e0e2
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Decode Keystore
+        env:
+          SIGNING_KEY_BASE64: ${{ secrets.SIGNING_KEY_BASE64 }}
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ "${{ steps.signing.outputs.is_repo }}" = "true" ]; then
+            cp -f "${{ steps.signing.outputs.jks_source }}" kt.jksx
+            echo "storePassword=${{ steps.signing.outputs.jks_password }}" > keystore.properties
+            echo "keyAlias=${{ steps.signing.outputs.jks_alias }}" >> keystore.properties
+            echo "keyPassword=${{ steps.signing.outputs.jks_password }}" >> keystore.properties
+            echo "storeFile=kt.jksx" >> keystore.properties
+            echo "SIGN_STORE_PASSWORD=${{ steps.signing.outputs.jks_password }}" >> "$GITHUB_ENV"
+            echo "SIGN_KEY_ALIAS=${{ steps.signing.outputs.jks_alias }}" >> "$GITHUB_ENV"
+            echo "SIGN_KEY_PASSWORD=${{ steps.signing.outputs.jks_password }}" >> "$GITHUB_ENV"
+          else
+            echo "$SIGNING_KEY_BASE64" | base64 -d > kt.jksx
+            echo "storePassword=$KEY_STORE_PASSWORD" > keystore.properties
+            echo "keyAlias=$KEY_ALIAS" >> keystore.properties
+            echo "keyPassword=$KEY_PASSWORD" >> keystore.properties
+            echo "storeFile=kt.jksx" >> keystore.properties
+            echo "SIGN_STORE_PASSWORD=$KEY_STORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "SIGN_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "SIGN_KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+          fi
+
+      - name: build
+        env:
+          SIGN_STORE_FILE: kt.jksx
+          SIGN_STORE_PASSWORD: ${{ env.SIGN_STORE_PASSWORD }}
+          SIGN_KEY_ALIAS: ${{ env.SIGN_KEY_ALIAS }}
+          SIGN_KEY_PASSWORD: ${{ env.SIGN_KEY_PASSWORD }}
+        run: ./gradlew assembleRelease
+
+      - name: Prepare App
+        run: |
+          find . -name "*.apk" -exec du -h {} \;
+          mkdir -p ${{ github.workspace }}/OutAPK/
+          find . -name "*.apk" -exec mv {} ${{ github.workspace }}/OutAPK/ \;
+
+      - name: Upload App To Artifact
+        uses: ./.github/actions/upload-sealed
+        with:
+          retention-days: 7
+          name: Aegis
+          path: ${{ github.workspace }}/OutAPK/*.apk
+          signing_is_repo: ${{ steps.signing.outputs.is_repo }}
+
+  gallery:
+    name: Build-Gallery
+    if: inputs.project == 'gallery'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Delete workflow runs
+        uses: Mattraks/delete-workflow-runs@v2
+        with:
+          token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          retain_days: 7
+          keep_minimum_runs: 1
+
+      - name: Resolve Signing
+        id: signing
+        uses: ./.github/actions/resolve-signing
+        with:
+          signing: ${{ env.INPUT_SIGNING }}
+          default_signing: secrets
+
+      - name: Checkout Source Code
+        run: |
+          git clone --depth 1 https://github.com/agogo233/Gallery Gallery_temp
+          rm -rf Gallery_temp/.github
+          shopt -s dotglob
+          mv -f Gallery_temp/* ./
+          rm -rf Gallery_temp
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools platforms;android-36'
+
+      - name: Decode Keystore
+        env:
+          SIGNING_KEY_BASE64: ${{ secrets.SIGNING_KEY_BASE64 }}
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ "${{ steps.signing.outputs.is_repo }}" = "true" ]; then
+            cp -f "${{ steps.signing.outputs.jks_source }}" kt.jksx
+            echo "storePassword=${{ steps.signing.outputs.jks_password }}" > keystore.properties
+            echo "keyAlias=${{ steps.signing.outputs.jks_alias }}" >> keystore.properties
+            echo "keyPassword=${{ steps.signing.outputs.jks_password }}" >> keystore.properties
+            echo "storeFile=../kt.jksx" >> keystore.properties
+          else
+            echo "$SIGNING_KEY_BASE64" | base64 -d > kt.jksx
+            echo "storePassword=$KEY_STORE_PASSWORD" > keystore.properties
+            echo "keyAlias=$KEY_ALIAS" >> keystore.properties
+            echo "keyPassword=$KEY_PASSWORD" >> keystore.properties
+            echo "storeFile=../kt.jksx" >> keystore.properties
+          fi
+
+      - name: Build
+        run: ./gradlew assembleFossRelease -Parmv8Only
+
+      - name: Prepare App
+        run: |
+          find . -name "*.apk" -exec du -h {} \;
+          mkdir -p ${{ github.workspace }}/OutAPK/
+          find . -name "*.apk" -exec mv {} ${{ github.workspace }}/OutAPK/ \;
+
+      - name: Upload App To Artifact
+        uses: ./.github/actions/upload-sealed
+        with:
+          retention-days: 7
+          name: Gallery
+          path: ${{ github.workspace }}/OutAPK/*.apk
+          signing_is_repo: ${{ steps.signing.outputs.is_repo }}
+
+  keepassdx:
+    name: Build-KeePassDX
+    if: inputs.project == 'keepassdx'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Delete workflow runs
+        uses: Mattraks/delete-workflow-runs@v2
+        with:
+          token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          retain_days: 7
+          keep_minimum_runs: 1
+
+      - name: Resolve Signing
+        id: signing
+        uses: ./.github/actions/resolve-signing
+        with:
+          signing: ${{ env.INPUT_SIGNING }}
+          default_signing: secrets
+
+      - name: Checkout Source Code
+        run: |
+            git clone  --depth 1 https://github.com/AoThen/KeePassDX KeePassDX_temp
+            mv -f KeePassDX_temp/* ./
+            rm -rf KeePassDX_temp
+
+      - name: Set up JDK
+        uses: actions/setup-java@f2beeb24e141e01a676f977032f5a29d81c9e27e # v5.1.0
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Set up Gradle without cache
+        uses: gradle/actions/setup-gradle@4d9f0ba0025fe599b4ebab900eb7f3a1d93ef4c2 # v5.0.0
+
+      - name: Decode Keystore
+        env:
+          SIGNING_KEY_BASE64: ${{ secrets.SIGNING_KEY_BASE64 }}
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ "${{ steps.signing.outputs.is_repo }}" = "true" ]; then
+            cp -f "${{ steps.signing.outputs.jks_source }}" app/kt.jksx
+            echo "storePassword=${{ steps.signing.outputs.jks_password }}" > keystore.properties
+            echo "keyAlias=${{ steps.signing.outputs.jks_alias }}" >> keystore.properties
+            echo "keyPassword=${{ steps.signing.outputs.jks_password }}" >> keystore.properties
+            echo "storeFile=kt.jksx" >> keystore.properties
+            echo "SIGN_STORE_PASSWORD=${{ steps.signing.outputs.jks_password }}" >> "$GITHUB_ENV"
+            echo "SIGN_KEY_ALIAS=${{ steps.signing.outputs.jks_alias }}" >> "$GITHUB_ENV"
+            echo "SIGN_KEY_PASSWORD=${{ steps.signing.outputs.jks_password }}" >> "$GITHUB_ENV"
+          else
+            echo "$SIGNING_KEY_BASE64" | base64 -d > app/kt.jksx
+            echo "storePassword=$KEY_STORE_PASSWORD" > keystore.properties
+            echo "keyAlias=$KEY_ALIAS" >> keystore.properties
+            echo "keyPassword=$KEY_PASSWORD" >> keystore.properties
+            echo "storeFile=kt.jksx" >> keystore.properties
+            echo "SIGN_STORE_PASSWORD=$KEY_STORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "SIGN_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "SIGN_KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+          fi
+
+      - name: build
+        env:
+          SIGN_STORE_FILE: kt.jksx
+          SIGN_STORE_PASSWORD: ${{ env.SIGN_STORE_PASSWORD }}
+          SIGN_KEY_ALIAS: ${{ env.SIGN_KEY_ALIAS }}
+          SIGN_KEY_PASSWORD: ${{ env.SIGN_KEY_PASSWORD }}
+        run: ./gradlew assembleRelease
+
+      - name: Prepare App
+        run: |
+          find . -name "*.apk" -exec du -h {} \;
+          mkdir -p ${{ github.workspace }}/OutAPK/
+          find . -name "*release.apk" -exec mv {} ${{ github.workspace }}/OutAPK/ \;
+
+      - name: Upload App To Artifact
+        uses: ./.github/actions/upload-sealed
+        with:
+          retention-days: 7
+          name: KeePassDX
+          path: ${{ github.workspace }}/OutAPK/*.apk
+          signing_is_repo: ${{ steps.signing.outputs.is_repo }}
+
+  material-files:
+    name: Build-MaterialFiles
+    if: inputs.project == 'material-files'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Delete workflow runs
+        uses: Mattraks/delete-workflow-runs@v2
+        with:
+          token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          retain_days: 7
+          keep_minimum_runs: 1
+
+      - name: Resolve Signing
+        id: signing
+        uses: ./.github/actions/resolve-signing
+        with:
+          signing: ${{ env.INPUT_SIGNING }}
+          default_signing: secrets
+
+      - name: Checkout Source Code
+        run: |
+            git clone  --depth 1 https://github.com/AoThen/MaterialFiles MaterialFiles_temp
+            mv -f MaterialFiles_temp/* ./
+            rm -rf MaterialFiles_temp
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+            distribution: 'temurin'
+            java-version: '21'
+
+      - name: Decode Keystore
+        env:
+          SIGNING_KEY_BASE64: ${{ secrets.SIGNING_KEY_BASE64 }}
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ "${{ steps.signing.outputs.is_repo }}" = "true" ]; then
+            cp -f "${{ steps.signing.outputs.jks_source }}" app/kt.jksx
+            echo "storeFile=app/kt.jksx" > signing.properties
+            echo "storePassword=${{ steps.signing.outputs.jks_password }}" >> signing.properties
+            echo "keyAlias=${{ steps.signing.outputs.jks_alias }}" >> signing.properties
+            echo "keyPassword=${{ steps.signing.outputs.jks_password }}" >> signing.properties
+            echo "STORE_PASSWORD=${{ steps.signing.outputs.jks_password }}" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=${{ steps.signing.outputs.jks_alias }}" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=${{ steps.signing.outputs.jks_password }}" >> "$GITHUB_ENV"
+          else
+            echo "$SIGNING_KEY_BASE64" | base64 -d > app/kt.jksx
+            echo "storeFile=app/kt.jksx" > signing.properties
+            echo "storePassword=$KEY_STORE_PASSWORD" >> signing.properties
+            echo "keyAlias=$KEY_ALIAS" >> signing.properties
+            echo "keyPassword=$KEY_PASSWORD" >> signing.properties
+            echo "STORE_PASSWORD=$KEY_STORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build
+        env:
+          STORE_FILE: app/kt.jksx
+          STORE_PASSWORD: ${{ env.STORE_PASSWORD }}
+          KEY_ALIAS: ${{ env.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ env.KEY_PASSWORD }}
+        run: ./gradlew assembleRelease
+
+      - name: Prepare App
+        run: |
+          mv app/build/outputs/apk/release/app-release.apk app/build/outputs/apk/release/MaterialFiles.apk
+          mkdir -p ${{ github.workspace }}/OutAPK/
+          find . -name "*.apk" -exec mv {} ${{ github.workspace }}/OutAPK/ \;
+
+      - name: Upload App To Artifact
+        uses: ./.github/actions/upload-sealed
+        with:
+          retention-days: 7
+          name: MaterialFiles
+          path: ${{ github.workspace }}/OutAPK/*.apk
+          signing_is_repo: ${{ steps.signing.outputs.is_repo }}
+
+  thunderbird:
+    name: Build-thunderbird-android
+    if: inputs.project == 'thunderbird'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Delete workflow runs
+        uses: Mattraks/delete-workflow-runs@v2
+        with:
+          token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          retain_days: 7
+          keep_minimum_runs: 1
+
+      - name: Resolve Signing
+        id: signing
+        uses: ./.github/actions/resolve-signing
+        with:
+          signing: ${{ env.INPUT_SIGNING }}
+          default_signing: secrets
+
+      - name: Checkout Source Code
+        run: |
+            git clone  --depth 1 https://github.com/AoThen/thunderbird-android thunderbird-android_temp
+            mv -f thunderbird-android_temp/* ./
+            rm -rf thunderbird-android_temp
+
+      - name: Set up JDK
+        uses: actions/setup-java@f2beeb24e141e01a676f977032f5a29d81c9e27e # v5.1.0
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Set up Gradle without cache
+        uses: gradle/actions/setup-gradle@4d9f0ba0025fe599b4ebab900eb7f3a1d93ef4c2 # v5.0.0
+
+      - name: Decode Keystore
+        env:
+          SIGNING_KEY_BASE64: ${{ secrets.SIGNING_KEY_BASE64 }}
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ "${{ steps.signing.outputs.is_repo }}" = "true" ]; then
+            cp -f "${{ steps.signing.outputs.jks_source }}" kt.jksx
+            echo "storePassword=${{ steps.signing.outputs.jks_password }}" > keystore.properties
+            echo "keyAlias=${{ steps.signing.outputs.jks_alias }}" >> keystore.properties
+            echo "keyPassword=${{ steps.signing.outputs.jks_password }}" >> keystore.properties
+            echo "storeFile=../kt.jksx" >> keystore.properties
+            echo "SIGN_STORE_PASSWORD=${{ steps.signing.outputs.jks_password }}" >> "$GITHUB_ENV"
+            echo "SIGN_KEY_ALIAS=${{ steps.signing.outputs.jks_alias }}" >> "$GITHUB_ENV"
+            echo "SIGN_KEY_PASSWORD=${{ steps.signing.outputs.jks_password }}" >> "$GITHUB_ENV"
+          else
+            echo "$SIGNING_KEY_BASE64" | base64 -d > kt.jksx
+            echo "storePassword=$KEY_STORE_PASSWORD" > keystore.properties
+            echo "keyAlias=$KEY_ALIAS" >> keystore.properties
+            echo "keyPassword=$KEY_PASSWORD" >> keystore.properties
+            echo "storeFile=../kt.jksx" >> keystore.properties
+            echo "SIGN_STORE_PASSWORD=$KEY_STORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "SIGN_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "SIGN_KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+          fi
+
+      - name: Prime configuration and dependency cache
+        env:
+          SIGN_STORE_FILE: ../kt.jksx
+          SIGN_STORE_PASSWORD: ${{ env.SIGN_STORE_PASSWORD }}
+          SIGN_KEY_ALIAS: ${{ env.SIGN_KEY_ALIAS }}
+          SIGN_KEY_PASSWORD: ${{ env.SIGN_KEY_PASSWORD }}
+        run: ./gradlew --no-daemon help
+
+      - name: Build Thunderbird application
+        env:
+          SIGN_STORE_FILE: ../kt.jksx
+          SIGN_STORE_PASSWORD: ${{ env.SIGN_STORE_PASSWORD }}
+          SIGN_KEY_ALIAS: ${{ env.SIGN_KEY_ALIAS }}
+          SIGN_KEY_PASSWORD: ${{ env.SIGN_KEY_PASSWORD }}
+        run: ./gradlew :app-thunderbird:assemble
+
+      - name: Build K9 application
+        env:
+          SIGN_STORE_FILE: ../kt.jksx
+          SIGN_STORE_PASSWORD: ${{ env.SIGN_STORE_PASSWORD }}
+          SIGN_KEY_ALIAS: ${{ env.SIGN_KEY_ALIAS }}
+          SIGN_KEY_PASSWORD: ${{ env.SIGN_KEY_PASSWORD }}
+        run: ./gradlew :app-k9mail:assemble
+
+      - name: Prepare App
+        run: |
+          find . -name "*.apk" -exec du -h {} \;
+          mkdir -p ${{ github.workspace }}/OutAPK/
+          find . -name "*release.apk" -exec mv {} ${{ github.workspace }}/OutAPK/ \;
+
+      - name: Upload App To Artifact
+        uses: ./.github/actions/upload-sealed
+        with:
+          retention-days: 7
+          name: thunderbird-android
+          path: ${{ github.workspace }}/OutAPK/*.apk
+          signing_is_repo: ${{ steps.signing.outputs.is_repo }}
+
+  nekobox:
+    name: Build-NekoBox
+    if: inputs.project == 'nekobox'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Delete workflow runs
+        uses: Mattraks/delete-workflow-runs@v2
+        with:
+          token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          retain_days: 7
+          keep_minimum_runs: 1
+
+      - name: Resolve Signing
+        id: signing
+        uses: ./.github/actions/resolve-signing
+        with:
+          signing: ${{ env.INPUT_SIGNING }}
+          default_signing: secrets
+
+      - name: Checkout Source Code
+        run: |
+          git clone --depth 1 https://github.com/AoThen/NekoBoxForAndroid NekoBox_temp
+          mv -f NekoBox_temp/* ./
+          rm -rf NekoBox_temp
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Android SDK & NDK
+        run: |
+          echo "y" | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --install "ndk;25.0.8775105" --sdk_root=$ANDROID_HOME
+
+      - name: Setup Go 1.24
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Decode Release Keystore
+        env:
+          SIGNING_KEY_BASE64: ${{ secrets.SIGNING_KEY_BASE64 }}
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ "${{ steps.signing.outputs.is_repo }}" = "true" ]; then
+            cp -f "${{ steps.signing.outputs.jks_source }}" release.keystore
+            echo "KEYSTORE_PASS=${{ steps.signing.outputs.jks_password }}" >> "$GITHUB_ENV"
+            echo "ALIAS_NAME=${{ steps.signing.outputs.jks_alias }}" >> "$GITHUB_ENV"
+            echo "ALIAS_PASS=${{ steps.signing.outputs.jks_password }}" >> "$GITHUB_ENV"
+          else
+            echo "$SIGNING_KEY_BASE64" | base64 -d > release.keystore
+            echo "KEYSTORE_PASS=$KEY_STORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "ALIAS_NAME=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "ALIAS_PASS=$KEY_PASSWORD" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build libcore (Go → AAR)
+        run: |
+          bash buildScript/lib/core/init.sh
+          bash buildScript/lib/core/build.sh
+
+      - name: Build APK (arm64-v8a, OSS flavor)
+        env:
+          KEYSTORE_PASS: ${{ env.KEYSTORE_PASS }}
+          ALIAS_NAME: ${{ env.ALIAS_NAME }}
+          ALIAS_PASS: ${{ env.ALIAS_PASS }}
+        run: ./gradlew assembleOssRelease --no-daemon --stacktrace
+
+      - name: Prepare Artifact
+        run: |
+          mkdir -p ${{ github.workspace }}/OutAPK/
+          find app/build/outputs/apk -name "*.apk" -exec cp {} ${{ github.workspace }}/OutAPK/ \;
+
+      - name: Upload APK To Artifact
+        uses: ./.github/actions/upload-sealed
+        with:
+          name: NekoBox-arm64-v8a
+          path: ${{ github.workspace }}/OutAPK/*.apk
+          retention-days: 7
+          signing_is_repo: ${{ steps.signing.outputs.is_repo }}
+
+  wakeonlan:
+    name: Build-WakeOnLan
+    if: inputs.project == 'wakeonlan'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Delete old workflow runs
+        uses: Mattraks/delete-workflow-runs@v2
+        with:
+          token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          retain_days: 7
+          keep_minimum_runs: 3
+
+      - name: Resolve Signing
+        id: signing
+        uses: ./.github/actions/resolve-signing
+        with:
+          signing: ${{ env.INPUT_SIGNING }}
+          default_signing: secrets
+
+      - name: Checkout Source Code
+        run: |
+            git clone --depth 1 https://github.com/Florianisme/WakeOnLan Florianisme/WakeOnLan
+            mv -f Florianisme/WakeOnLan/* ./
+            rm -rf Florianisme/WakeOnLan
+            rm -rf wear
+
+      - name: Set up JDK and Gradle
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Decode Keystore
+        env:
+          SIGNING_KEY_BASE64: ${{ secrets.SIGNING_KEY_BASE64 }}
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ "${{ steps.signing.outputs.is_repo }}" = "true" ]; then
+            cp -f "${{ steps.signing.outputs.jks_source }}" app/kt.jksx
+            echo "" >> gradle.properties
+            echo "UPLOAD_KEYSTORE_PATH=kt.jksx" >> gradle.properties
+            echo "KEYSTORE_PASSWORD=${{ steps.signing.outputs.jks_password }}" >> gradle.properties
+            echo "KEY_ALIAS=${{ steps.signing.outputs.jks_alias }}" >> gradle.properties
+            echo "KEY_PASSWORD=${{ steps.signing.outputs.jks_password }}" >> gradle.properties
+          else
+            echo "$SIGNING_KEY_BASE64" | base64 -d > app/kt.jksx
+            echo "" >> gradle.properties
+            echo "UPLOAD_KEYSTORE_PATH=kt.jksx" >> gradle.properties
+            echo "KEYSTORE_PASSWORD=$KEY_STORE_PASSWORD" >> gradle.properties
+            echo "KEY_ALIAS=$KEY_ALIAS" >> gradle.properties
+            echo "KEY_PASSWORD=$KEY_PASSWORD" >> gradle.properties
+          fi
+
+      - name: Build With Gradle
+        run: |
+          chmod +x gradlew
+          ./gradlew --parallel --max-workers=8 bundlerelease assemblerelease
+
+      - name: Prepare App
+        run: |
+          mkdir -p ${{ github.workspace }}/TVBox/
+          find . -name "*.apk" -exec mv {} ${{ github.workspace }}/TVBox/ \;
+
+      - name: Upload App To Artifact
+        uses: ./.github/actions/upload-sealed
+        with:
+          retention-days: 7
+          name: WakeOnLan
+          path: ${{ github.workspace }}/TVBox/*.apk
+          signing_is_repo: ${{ steps.signing.outputs.is_repo }}
+
+  proxmox:
+    name: Build-Proxmox
+    if: inputs.project == 'proxmox'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Delete workflow runs
+        uses: Mattraks/delete-workflow-runs@v2
+        with:
+          token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          retain_days: 7
+          keep_minimum_runs: 1
+
+      - name: Resolve Signing
+        id: signing
+        uses: ./.github/actions/resolve-signing
+        with:
+          signing: ${{ env.INPUT_SIGNING }}
+          default_signing: secrets
+
+      - name: Checkout Source Code
+        run: |
+          git clone --depth 1 https://github.com/agogo233/Proxmox-VE-Mobile ProxmoxVEMobile_temp
+          echo "tag=$(git -C ProxmoxVEMobile_temp log --date=format:'%Y%m%d-%H%M' --pretty=format:%cd -1)" >> $GITHUB_ENV
+          echo "commitS=$(git -C ProxmoxVEMobile_temp rev-parse --short HEAD)" >> $GITHUB_ENV
+          mv -f ProxmoxVEMobile_temp/* ./
+          rm -rf ProxmoxVEMobile_temp
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: 17
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Decode Keystore
+        env:
+          SIGNING_KEY_BASE64: ${{ secrets.SIGNING_KEY_BASE64 }}
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ "${{ steps.signing.outputs.is_repo }}" = "true" ]; then
+            cp -f "${{ steps.signing.outputs.jks_source }}" keystore.jks
+            {
+              echo "storeFile=./keystore.jks"
+              echo "storePassword=${{ steps.signing.outputs.jks_password }}"
+              echo "keyAlias=${{ steps.signing.outputs.jks_alias }}"
+              echo "keyPassword=${{ steps.signing.outputs.jks_password }}"
+            } > keystore.properties
+          else
+            for v in SIGNING_KEY_BASE64 KEY_STORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+              if [ -z "${!v}" ]; then
+                echo "::error::未配置 secrets.$v"
+                exit 1
+              fi
+            done
+            echo "$SIGNING_KEY_BASE64" | base64 -d > keystore.jks
+            {
+              echo "storeFile=./keystore.jks"
+              echo "storePassword=$KEY_STORE_PASSWORD"
+              echo "keyAlias=$KEY_ALIAS"
+              echo "keyPassword=$KEY_PASSWORD"
+            } > keystore.properties
+          fi
+          test -s keystore.jks
+
+      - name: Pin Gradle wrapper
+        run: |
+          sed -i 's#gradle-9.0-milestone-1-bin.zip#gradle-8.7-bin.zip#' gradle/wrapper/gradle-wrapper.properties
+          grep -q 'gradle-8.7-bin' gradle/wrapper/gradle-wrapper.properties || { echo "::error::Gradle wrapper 未固定到 8.7"; exit 1; }
+          grep distributionUrl gradle/wrapper/gradle-wrapper.properties
+
+      - name: Generate sign init script
+        run: |
+          cat > "$GITHUB_WORKSPACE/sign.gradle" <<'EOF'
+          allprojects { pr ->
+              pr.plugins.withId("com.android.application") {
+                  pr.android {
+                      signingConfigs {
+                          release {
+                              def kf = rootProject.file("keystore.properties")
+                              if (!kf.exists()) {
+                                  throw new GradleException("keystore.properties missing, cannot configure release signing")
+                              }
+                              def kp = new Properties()
+                              kf.withInputStream { kp.load(it) }
+                              storeFile rootProject.file(kp.storeFile)
+                              storePassword kp.storePassword
+                              keyAlias kp.keyAlias
+                              keyPassword kp.keyPassword
+                          }
+                      }
+                      buildTypes.matching { it.name == "release" }.all { bt ->
+                          bt.signingConfig = signingConfigs.getByName("release")
+                      }
+                  }
+              }
+          }
+          EOF
+
+      - name: Build Release With Gradle
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease -I "$GITHUB_WORKSPACE/sign.gradle" --no-daemon
+
+      - name: Prepare App
+        run: |
+          set -euo pipefail
+          test -d app/build/outputs/apk/release
+          apk="$(find app/build/outputs/apk/release -name '*.apk' ! -name '*unsigned*' | head -n 1)"
+          if [ -z "$apk" ]; then
+            echo "::error::未找到签名 Release APK"
+            exit 1
+          fi
+          mkdir -p "${{ github.workspace }}/OutAPK/"
+          cp "$apk" "${{ github.workspace }}/OutAPK/ProxmoxVEMobile_${{ env.tag }}_${{ env.commitS }}_Release.apk"
+
+      - name: Upload App To Artifact
+        uses: ./.github/actions/upload-sealed
+        with:
+          retention-days: 7
+          name: ProxmoxVEMobile
+          path: ${{ github.workspace }}/OutAPK/*.apk
+          signing_is_repo: ${{ steps.signing.outputs.is_repo }}

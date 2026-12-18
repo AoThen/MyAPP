@@ -1,0 +1,540 @@
+name: Build TVBOX APP
+
+on:
+  # 定时构建已停用（FongMi 分支缺私有 native AAR 无法在公共 CI 构建），
+  # 改为仅手动触发，需要时在 Actions 页面 Run workflow
+  # schedule:
+  #   - cron: '0 0 * * *'
+  workflow_dispatch:
+    inputs:
+      rebuild:
+        description: "忽略构建记录以重新构建"
+        required: false
+        type: boolean
+      donotpublish:
+        description: "构建后不提交发布新版"
+        required: false
+        type: boolean
+      crosswalk:
+        description: "是否修改crosswalk源"
+        required: false
+        type: boolean
+      testOption:
+        description: "arm64支持 不支持ijk解码"
+        required: false
+        type: boolean
+      signing:
+        description: "签名选择（auto=默认 TVBoxOSC.jks）"
+        required: true
+        default: auto
+        type: choice
+        options:
+          - auto
+          - legado
+          - tvboxosc
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    permissions:
+      actions: write
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - userName: q215613905
+            repoName: TVBoxOS
+            branchName: main
+            java_ver: 17
+
+          - userName: takagen99
+            repoName: Box
+            branchName: main
+            java_ver: 17
+
+          - userName: FongMi
+            repoName: TV
+            branchName: fongmi
+            java_ver: 17
+
+          - userName: AoThen
+            repoName: TV-APK
+            branchName: dev
+            java_ver: 17
+
+          # - userName: mlabalabala
+          #   repoName: box
+          #   branchName: main
+
+          #会闪退
+          # - userName: chengxue2020
+          #   repoName: takagen99
+          #   branchName: main
+          #   java_ver: 17
+
+          #无法编译
+          # - userName: chengxue2020
+          #   repoName: q215613905-Tbox
+          #   branchName: main
+          #   java_ver: 17
+
+          #自定义
+          - userName: AoThen
+            repoName: ABox
+            branchName: dev
+            java_ver: 17
+
+          - userName: AoThen
+            repoName: XBox
+            branchName: dev
+            java_ver: 17
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Delete workflow runs
+        uses: Mattraks/delete-workflow-runs@v2
+        with:
+          token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          retain_days: 7
+          keep_minimum_runs: 2
+
+      - name: Resolve Signing
+        id: signing
+        uses: ./.github/actions/resolve-signing
+        with:
+          signing: ${{ inputs.signing }}
+          default_signing: tvboxosc
+
+      - name: Check New Commit
+        run: |
+          upStream=https://github.com/${{ matrix.userName }}/${{ matrix.repoName }}
+          echo "upStream=$upStream" >> $GITHUB_ENV
+          commit=$(curl -sL $upStream/commits/${{ matrix.branchName }} |grep -o "/${{ matrix.userName }}/${{ matrix.repoName }}/commit/[a-z0-9]\+" |head -1 | cut -d\/ -f5)
+          if [[ -z "${commit}" ]]; then
+            commit=$(curl -s "https://api.github.com/repos/${{ matrix.userName }}/${{ matrix.repoName }}/commits/${{ matrix.branchName }}?per_page=1" | jq -r '.sha' )
+          fi
+          if ! grep -q "$commit" README.md || [ "${{ inputs.rebuild }}" == "true" ]; then
+            echo "commit=$commit" >> $GITHUB_ENV
+            echo "commitS=${commit:0:7}" >> $GITHUB_ENV
+          fi
+          echo "commit=$commit"
+
+      - name: Checkout Source Code
+        if: ${{ env.commit }}
+        run: |
+          git clone ${{ env.upStream }} TVBoxOSC
+          cd TVBoxOSC
+          git checkout ${{ env.commit }}
+          echo "tag=$(git log --date=format:'%Y%m%d-%H%M' --pretty=format:%cd ${{ env.commitS }} -1)" >> $GITHUB_ENV
+          echo "tagx=${{ matrix.userName }}-${{ matrix.repoName }}-${{ matrix.branchName }}-$(git log --date=format:'%Y%m%d-%H%M' --pretty=format:%cd ${{ env.commitS }} -1)" >> $GITHUB_ENV
+          if [[ "${{ matrix.userName }}" == "xinyi1984" && "${{ matrix.repoName }}" == "TV" && "${{ matrix.branchName }}" == "fongmi" ]]; then
+            sed -i 's|/home/runner/work/TVBox-TV/TVBox-TV|${{ github.workspace }}|g' settings.gradle
+          fi
+
+      # === FongMi: 完全自主编译 mpv/ffmpeg native 库并封装 AAR（仅 FongMi 分支） ===
+      - name: FongMi Native Checkout
+        if: ${{ env.commit != '' && (matrix.userName == 'FongMi' || matrix.repoName == 'TV-APK') }}
+        run: |
+          set -euxo pipefail
+          MPA="${{ github.workspace }}/mpv-android"
+          git clone --depth 1 --branch fongmi https://github.com/FongMi/mpv-android.git "$MPA"
+          # FongMi/mpv fongmi 分支 motion.c 需 libplacebo PL_HAVE_FRAME_SHADER_MIXER，
+          # 对应宏现已由 libplacebo fongmi 分支提供，与 mpv-android 默认 v_ci_libplacebo=fongmi 匹配
+          git clone --depth 1 --branch fongmi https://github.com/FongMi/mpv.git "$MPA/buildscripts/deps/mpv"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends autoconf pkgconf libtool ninja-build cmake python3-pip gperf nasm patch ant
+          sudo pip3 install meson
+
+      - name: FongMi Native Export Env
+        if: ${{ env.commit != '' && (matrix.userName == 'FongMi' || matrix.repoName == 'TV-APK') }}
+        run: |
+          set -euxo pipefail
+          cd "${{ github.workspace }}/mpv-android/buildscripts"
+          ./include/ci.sh export >> "$GITHUB_ENV"
+
+      - name: FongMi Native Cache
+        if: ${{ env.commit != '' && (matrix.userName == 'FongMi' || matrix.repoName == 'TV-APK') }}
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/mpv-android-cache
+          # 同一 prefix 依赖 hash 对 TV/TV-APK 两个分支相同，并行保存会争抢同一
+          # key，按 repoName 隔离避免互相覆盖
+          key: "${{ env.CACHE_IDENTIFIER }}-${{ matrix.repoName }}"
+          enableCrossOsArchive: true
+
+      - name: FongMi Native Build
+        if: ${{ env.commit != '' && (matrix.userName == 'FongMi' || matrix.repoName == 'TV-APK') }}
+        run: |
+          set -euxo pipefail
+          cd "${{ github.workspace }}/mpv-android/buildscripts"
+          mkdir -p "${{ runner.temp }}/mpv-android-cache"
+          # CMake >=3.27 移除对 <3.5 的兼容；uavs3d 等老依赖的 CMakeLists
+          # 声明 min<3.5 会报错，导出该环境变量让 CMake 降级绕过
+          export CMAKE_POLICY_VERSION_MINIMUM=3.5
+          # 依赖下载（mbedtls/ffmpeg 等经 wget 拉 GitHub release）偶发 502/503/504
+          # 瞬时故障；wget 默认不重试会直接中断整个编译。写 ~/.wgetrc 让所有
+          # wget 调用对 5xx 重试（ci.sh 的 export WGET 只加 --progress，不覆盖这些）
+          printf 'tries = 5\nretry_connrefused = on\nretry_on_http_error = 500,502,503,504\n' > "$HOME/.wgetrc"
+          # FongMi/mpv fongmi 分支 motion.c 已需 libplacebo PL_HAVE_FRAME_SHADER_MIXER，
+          # 对应宏现由 libplacebo fongmi 分支提供；锁定 fongmi 与默认构建一致
+          export MPV_GIT_REF=fongmi
+          CACHE_MODE=folder CACHE_FOLDER="${{ runner.temp }}/mpv-android-cache" ./include/ci.sh install
+          MPV_ANDROID_NATIVE_ONLY=1 ./include/ci.sh build
+
+      - name: FongMi Native JNI & Package
+        if: ${{ env.commit != '' && (matrix.userName == 'FongMi' || matrix.repoName == 'TV-APK') }}
+        run: |
+          set -euxo pipefail
+          MPA="${{ github.workspace }}/mpv-android"
+          SCRIPTS="${{ github.workspace }}/.github/scripts"
+          TMP="${{ runner.temp }}"
+          # ffmpeg_jni.cc 必须与 app 的 media 版本匹配（JNI 签名随版本变化）：
+          # FongMi 用 FongMi/media fork (1.11.0) → 取 1.11.1；TV-APK 用官方 media 1.8.0
+          if [ "${{ matrix.repoName }}" == "TV-APK" ]; then
+            JNI_VER=1.8.0
+          else
+            JNI_VER=1.11.1
+          fi
+          curl -sL -o "$TMP/ffmpeg_jni.cc" \
+            "https://raw.githubusercontent.com/androidx/media/$JNI_VER/libraries/decoder_ffmpeg/src/main/jni/ffmpeg_jni.cc"
+          # NDK 由 download-sdk.sh 置于 buildscripts/sdk/android-ndk-r30
+          bash -e "$SCRIPTS/build_ffmpeg_jni.sh" \
+            "$MPA/buildscripts/sdk/android-ndk-r30" "$TMP/ffmpeg_jni.cc" \
+            "$MPA/buildscripts/prefix" "$TMP/mpv-jni"
+          python3 "$SCRIPTS/make_mpv_aars.py" \
+            --libs-dir "$MPA/app/src/main/libs" \
+            --jni-dir "$TMP/mpv-jni" \
+            --out-dir "${{ github.workspace }}/TVBoxOSC/app/libs"
+          # 清理 native 源，释放磁盘
+          rm -rf "$MPA"
+
+      - name: Extra Modify
+        if: ${{ env.commit }}
+        working-directory: TVBoxOSC
+        run: |
+          echo '修改VersionName'
+          if [ "${{ matrix.userName }}" == "takagen99" ]; then
+            # 进行 sed 修改
+            sed -i 's/\.concat(buildTime())/ +\"${{ env.tag }}\"/g' app/build.gradle 
+            # 目前关于页面没有合并我的分支
+            sed -i "/android:text=/s#=\"#=\"${{ env.tag }}\\\\n\\\\n#" app/src/main/res/layout/dialog_about.xml
+          elif [ "${{ matrix.userName }}" == "FongMi" ] || [ "${{ matrix.repoName }}" == "TV-APK" ] ; then
+            sed -i 's/TeamNewPipe/teamnewpipe/g' app/build.gradle
+            sed -i '/buildPython("D:\/Programs\/Python\/Python38\/python.exe")/d' pyramid/build.gradle || true
+            if [ "${{ matrix.userName }}" == "FongMi" ]; then
+              # 方案A: 使用 FongMi 的 media3 fork (release-1.11.0-fongmi 分支)
+              # 克隆 fork 到同级目录，通过 project 依赖替代 Maven 依赖
+              git clone --branch release-1.11.0-fongmi --depth 1 https://github.com/FongMi/media.git ../media
+              mkdir -p app/src/main/java/androidx/media3/exoplayer/source/preload
+              mkdir -p app/src/main/java/androidx/media3/ui
+              mkdir -p app/src/main/java/androidx/media3/mpvplayer
+              # 只复制 fork 不包含的存根类
+              cp -r ${{ github.workspace }}/patches/fongmi/app/src/main/java/androidx/media3/exoplayer/source/preload/* app/src/main/java/androidx/media3/exoplayer/source/preload/
+              cp -r ${{ github.workspace }}/patches/fongmi/app/src/main/java/androidx/media3/ui/PlayerSeekView.java app/src/main/java/androidx/media3/ui/
+              cp -r ${{ github.workspace }}/patches/fongmi/app/src/main/java/androidx/media3/mpvplayer/* app/src/main/java/androidx/media3/mpvplayer/
+              # settings.gradle: 注册 build-logic 约定插件 + Kotlin 插件版本声明
+              sed -i 's/pluginManagement {/pluginManagement {\n    includeBuild("..\/media\/build-logic")\n    plugins { id("org.jetbrains.kotlin.android") version "2.2.0" }/' settings.gradle
+              # 合并 media3 版本目录到 libs（Python 合并 TOML 覆盖 libs.versions.toml，由 Gradle 自动加载）
+              python3 "${{ github.workspace }}/.github/scripts/merge_toml.py"
+              # 添加 media3 模块（项目名=media 内部引用用连字符，目录名=实际目录用下划线）
+              for entry in common:common session:session exoplayer:exoplayer container:container decoder:decoder ui:ui ui-danmaku:ui_danmaku database:database datasource:datasource datasource-okhttp:datasource_okhttp extractor:extractor; do
+                proj="${entry%%:*}"
+                dir="${entry##*:}"
+                echo "include ':lib-${proj}'" >> settings.gradle
+                echo "project(':lib-${proj}').projectDir = new File(rootDir, '../media/libraries/${dir}')" >> settings.gradle
+              done
+              # 删除 test 依赖（release 构建不需要）
+              sed -i '/testImplementation/d' ../media/libraries/*/build.gradle.kts
+              sed -i '/androidTestImplementation/d' ../media/libraries/*/build.gradle.kts
+              # 替换 Maven 依赖为 project 依赖
+              for dep in common session ui exoplayer extractor datasource database datasource-okhttp; do
+                sed -i "/^    coreLibraryDesugaring libs.desugar/i\    implementation project(':lib-${dep}')" app/build.gradle
+              done
+              # fork 的 DefaultRenderersFactory 缺少 setFfmpegAudioPrefer/setFfmpegVideoPrefer（在文件末尾 } 前插入）
+              sed -i '$ i\  public DefaultRenderersFactory setFfmpegAudioPrefer(boolean prefer) { return this; }\n  public DefaultRenderersFactory setFfmpegVideoPrefer(boolean prefer) { return this; }\n  public DefaultRenderersFactory setEnableDv7HevcFallback(boolean enable) { return this; }\n' ../media/libraries/exoplayer/src/main/java/androidx/media3/exoplayer/DefaultRenderersFactory.java
+              # debug view 的 sed（fork 的 PlayerView 没有这些方法）
+              sed -i 's/getPlayerView()\.isDebugViewVisible()/false/g' app/src/main/java/com/fongmi/android/tv/ui/activity/PlaybackActivity.java
+              sed -i 's/getPlayerView()\.toggleDebugView();/\/\/ removed by patch/' app/src/main/java/com/fongmi/android/tv/ui/activity/PlaybackActivity.java
+              sed -i 's/getPlayerView()\.hideDebugView();/\/\/ removed by patch/' app/src/main/java/com/fongmi/android/tv/ui/activity/PlaybackActivity.java
+            fi
+          elif [ "${{ matrix.userName }}" == "chengxue2020" ]; then
+            echo '空'
+          elif [ "${{ matrix.userName }}" == "mlabalabala" ]; then
+            sed -i "/versionName/s#[0-9a-zA-Z_\.\'\"-]\+\$#\'${{ env.tag }}\'#" app/build.gradle
+            sed -i "/android:text=/s#=\"#=\"${{ env.tag }}\\\\n\\\\n#" app/src/main/res/layout/dialog_about.xml
+          elif [ "${{ matrix.userName }}" == "xinyi1984" ]; then
+            # 进行 sed 修改
+            sed -i 's/\.concat(buildTime())/ +\"${{ env.tag }}\"/g' app/build.gradle 
+          elif [ "${{ matrix.userName }}" == "AoThen" ] ; then
+            # 进行 sed 修改
+            sed -i 's/\.concat(buildTime())/ +\"${{ env.tag }}\"/g' app/build.gradle 
+            sed -i "/android:text=/s#=\"#=\"${{ env.tagx }}\\\\n\\\\n#" app/src/main/res/layout/dialog_about.xml
+          else
+             sed -i "/versionName/s#[0-9a-zA-Z_\.\'\"-]\+\$#\'${{ env.tag }}\'#" app/build.gradle
+             sed -i "/android:text=/s#=\"#=\"${{ env.tag }}\\\\n\\\\n#" app/src/main/res/layout/dialog_about.xml
+          fi
+        continue-on-error: true
+
+      - name: crosswalk Modify
+        if: ${{ env.commit && inputs.crosswalk }}
+        working-directory: TVBoxOSC
+        run: |
+          echo 'crosswalk源，防挂'
+          if grep -q 'crosswalk' build.gradle; then
+            sed -i "/crosswalk/a\        maven { url 'https://o0halflife0o.github.io/crosswalk/releases/crosswalk/android/maven2' }" build.gradle
+          else
+            sed -i "/jitpack.io/a\        maven { url 'https://o0halflife0o.github.io/crosswalk/releases/crosswalk/android/maven2' }" build.gradle
+          fi
+
+
+      # - name: Compress Source Code
+      #   if: ${{ env.commit }}
+      #   working-directory: TVBoxOSC
+      #   run: |
+      #     #zip -q -x ".git/*" -x  ".github/*" -r sourceCode-${{ env.commitS }}.zip .
+      #     tar -cJf sourceCode-${{ env.commitS }}.tar.xz --exclude=.git --exclude=.github *
+
+      - name: Option For Test
+        if: ${{ inputs.testOption }}
+        working-directory: TVBoxOSC
+        run: |
+          #添加arm64支持，不支持ijk解码
+          sed -i "/armeabi-v7a[\'\"]$/s#\$#, 'arm64-v8a'#" app/build.gradle
+          sed -i "/armeabi-v7a[\'\"]$/s#\$#, 'arm64-v8a'#" player/build.gradle
+
+      - name: Setup Python
+        if: ${{ (matrix.userName == 'q215613905' || matrix.userName == 'takagen99' || matrix.userName == 'FongMi' || matrix.userName == 'AoThen') && env.commit && (matrix.repoName != 'TV-APK') }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Setup Python
+        if: ${{ (matrix.userName == 'FongMi' || matrix.userName == 'AoThen') && env.commit && (matrix.repoName == 'TV') }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install Python dependencies
+        if: ${{ (matrix.userName == 'q215613905' || matrix.userName == 'takagen99' || matrix.userName == 'FongMi' || matrix.userName == 'AoThen') && env.commit && (matrix.repoName != 'TV-APK') }}
+        run: |
+          python -m pip install --upgrade pip
+          pip install lxml ujson pyquery requests jsonpath cachetools pycryptodome beautifulsoup4
+
+      - name: Modify pyramid——build.gradle
+        if: ${{ env.commit && (matrix.repoName != 'TV-APK') }}
+        working-directory: TVBoxOSC
+        run: |
+          sed -i '/buildPython("D:\/Programs\/Python\/Python38\/python.exe")/d' pyramid/build.gradle || true
+
+      - name: Setup Python local.properties
+        if: ${{ env.commit && (matrix.repoName != 'TV-APK') }}
+        working-directory: TVBoxOSC
+        run: echo "" > local.properties
+
+      - name: Setup TV-APK local.properties
+        if: ${{ env.commit && matrix.repoName == 'TV-APK' }}
+        working-directory: TVBoxOSC
+        run: |
+          if [ "${{ steps.signing.outputs.is_repo }}" != "true" ]; then
+            echo "::error::TVBox 构建不支持 secrets 签名，请选择 auto/legado/tvboxosc"
+            exit 1
+          fi
+          # TV-APK 上游 build.gradle 的 signingConfigs.release 读取这些 key
+          echo "storeFile=./TVBoxOSC.jks" > local.properties
+          echo "keyAlias=${{ steps.signing.outputs.jks_alias }}" >> local.properties
+          echo "storePassword=${{ steps.signing.outputs.jks_password }}" >> local.properties
+
+
+      - name: Release Apk Sign
+        if: ${{ env.commit }}
+        working-directory: TVBoxOSC
+        run: |
+          if [ "${{ steps.signing.outputs.is_repo }}" != "true" ]; then
+            echo "::error::TVBox 构建不支持 secrets 签名，请选择 auto/legado/tvboxosc"
+            exit 1
+          fi
+          # TV-APK 上游已有自有 signingConfigs（build.gradle signingConfigs.release
+          # 读 local.properties 的 storeFile/keyAlias/storePassword），跳过 sed 注入；
+          # 其余分支（TVBoxOS/XBox/ABox 等）仍按原逻辑注入签名配置
+          if [ "${{ matrix.userName }}" != "FongMi" ] && [ "${{ matrix.repoName }}" != "TV-APK" ]; then
+            signingConfigs='ICAgIHNpZ25pbmdDb25maWdzIHtcCiAgICAgICAgaWYgKHByb2plY3QuaGFzUHJvcGVydHkoIlJFTEVBU0VfU1RPUkVfRklMRSIpKSB7XAogICAgICAgICAgICBteUNvbmZpZyB7XAogICAgICAgICAgICAgICAgc3RvcmVGaWxlIGZpbGUoUkVMRUFTRV9TVE9SRV9GSUxFKVwKICAgICAgICAgICAgICAgIHN0b3JlUGFzc3dvcmQgUkVMRUFTRV9TVE9SRV9QQVNTV09SRFwKICAgICAgICAgICAgICAgIGtleUFsaWFzIFJFTEVBU0VfS0VZX0FMSUFTXAogICAgICAgICAgICAgICAga2V5UGFzc3dvcmQgUkVMRUFTRV9LRVlfUEFTU1dPUkRcCiAgICAgICAgICAgICAgICB2MVNpZ25pbmdFbmFibGVkIHRydWVcCiAgICAgICAgICAgICAgICB2MlNpZ25pbmdFbmFibGVkIHRydWVcCiAgICAgICAgICAgICAgICBlbmFibGVWM1NpZ25pbmcgPSB0cnVlXAogICAgICAgICAgICAgICAgZW5hYmxlVjRTaWduaW5nID0gdHJ1ZVwKICAgICAgICAgICAgfVwKICAgICAgICB9XAogICAgfVwKXA=='
+            signingConfig='ICAgICAgICAgICAgaWYgKHByb2plY3QuaGFzUHJvcGVydHkoIlJFTEVBU0VfU1RPUkVfRklMRSIpKSB7XAogICAgICAgICAgICAgICAgc2lnbmluZ0NvbmZpZyA9IHNpZ25pbmdDb25maWdzLm15Q29uZmlnXAogICAgICAgICAgICB9XAo='
+            signingConfigs="$(echo "$signingConfigs" |base64 -d )"
+            signingConfig="$(echo "$signingConfig" |base64 -d )"
+            sed -i -e "/defaultConfig {/i\\$signingConfigs " -e "/debug {/a\\$signingConfig " -e "/release {/a\\$signingConfig " app/build.gradle
+          fi
+          cp -f "${{ steps.signing.outputs.jks_source }}" app/TVBoxOSC.jks
+          if [ "${{ matrix.userName }}" == "FongMi" ]; then
+            echo "storeFile=./TVBoxOSC.jks" >> local.properties
+            echo "keyAlias=${{ steps.signing.outputs.jks_alias }}" >> local.properties
+            echo "storePassword=${{ steps.signing.outputs.jks_password }}" >> local.properties
+          else
+            sed -i '$a\RELEASE_STORE_FILE=./TVBoxOSC.jks'     ./gradle.properties
+            sed -i '$a\RELEASE_KEY_ALIAS=${{ steps.signing.outputs.jks_alias }}'            ./gradle.properties
+            sed -i '$a\RELEASE_STORE_PASSWORD=${{ steps.signing.outputs.jks_password }}'       ./gradle.properties
+            sed -i '$a\RELEASE_KEY_PASSWORD=${{ steps.signing.outputs.jks_password }}'         ./gradle.properties
+          fi
+
+      - uses: actions/setup-java@v4
+        if: ${{ matrix.java_ver }}
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java_ver }}
+
+      - name: Setup Java 11
+        if: ${{ env.commit && (matrix.userName == 'FongMi' && matrix.branchName =='kitkat') }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '11'
+
+      - uses: gradle/actions/setup-gradle@v4
+        if: ${{ env.commit }}
+
+      - name: Build With Gradle
+        if: ${{ env.commit }}
+        working-directory: TVBoxOSC
+        run: |
+          chmod +x gradlew
+          ./gradlew assemblerelease --build-cache --parallel --warning-mode all
+
+      - name: Prepare App
+        if: ${{ env.commit }}
+        working-directory: TVBoxOSC
+        run: |
+          rm -rf apk/
+          mkdir -p apk/
+          find ~ -name "*.apk"
+          #*release*.apk
+          for file in `find ~ -name "*.apk" -print`; do
+            # 获取文件的基本名称
+            base=$(basename "$file")
+            # 如果文件是 TVBox_ 开头
+            if [[ "$base" == TVBox_* ]]; then
+              new_base=$(echo "$base" | sed "s/release/${{ matrix.userName }}_${{ matrix.repoName }}_${{ matrix.branchName }}_${{ env.tag }}/")
+            else
+              new_base="TVBox_${{ matrix.userName }}_${{ matrix.repoName }}_${{ matrix.branchName }}_${{ env.tag }}_$base"
+            fi
+            # 移动并重命名文件
+            mv "$file" "apk/$new_base"
+          done
+          # mv sourceCode-${{ env.commitS }}.* apk/
+
+# lastCommit=$(grep "${{ matrix.userName }}\/${{ matrix.repoName }}" ${{ github.workspace }}/README.md |grep -o '[a-z0-9]\{40\}')
+
+      - name: Release Note
+        if: ${{ env.commit }}
+        working-directory: TVBoxOSC
+        run: |
+
+            if grep -q "${{ matrix.userName }}\/${{ matrix.repoName }}\/tree\/${{ matrix.branchName }}" ${{ github.workspace }}/README.md; then
+                lastCommit=$(grep "${{ matrix.userName }}\/${{ matrix.repoName }}\/tree\/${{ matrix.branchName }}" ${{ github.workspace }}/README.md |grep -o '[a-z0-9]\{40\}')
+            else
+                lastCommit=${{ env.commit }}
+            fi
+
+            export LESSCHARSET=utf-8
+            echo -e "Credit: [${{ matrix.userName }}](${{ env.upStream }})\nCommit: ${{ env.commit }}\nChangelog:\n\`\`\`" > apk/${{ matrix.userName }}-Release.log
+
+            if [ "${{ env.commit }}" == "${lastCommit}" ]; then
+              COMMIT_MESSAGE=$(git log --pretty=format:%B ${{ env.commitS }} -1 |sed -e "s# \{2,\}#\n#g" -e "/^Merge \(pull\|branch\|remote\)/d" -e '/^$/d' |cat -n |sort -k2,2 -k1,1n |uniq -f1 |sort -k1,1n |cut -f2- )
+            else
+              COMMIT_MESSAGE=$(git log --pretty=format:%B ${{ env.commitS }}...${lastCommit:0:7} |sed -e "s# \{2,\}#\n#g" -e "/^Merge \(pull\|branch\|remote\)/d" -e '/^$/d' |cat -n |sort -k2,2 -k1,1n |uniq -f1 |sort -k1,1n |cut -f2- )
+            fi
+
+            echo $COMMIT_MESSAGE
+
+            echo "$COMMIT_MESSAGE" >> apk/${{ matrix.userName }}-Release.log
+            echo -e '\n```' >> apk/${{ matrix.userName }}-Release.log
+
+      - name: Upload App To Artifact
+        uses: ./.github/actions/upload-sealed
+        if: ${{ env.commit }}
+        with:
+          retention-days: 7
+          name: ${{ matrix.userName }}-${{ matrix.repoName }}
+          path: |
+            TVBoxOSC/apk/*.apk
+          signing_is_repo: ${{ steps.signing.outputs.is_repo }}
+
+      - name: Whether Or Not to Publish
+        if: ${{ inputs.donotpublish && env.commit }}
+        run: |
+          echo "commit=" >> $GITHUB_ENV
+
+      - name: Release APP
+        uses: softprops/action-gh-release@v2
+        if: ${{ env.commit }}
+        with:
+          name: ${{ env.tagx }}
+          tag_name: ${{ env.tagx }}
+          body_path: TVBoxOSC/apk/${{ matrix.userName }}-Release.log
+          files: |
+            TVBoxOSC/apk/*.apk
+
+      - name: Push to main
+        if: ${{ env.commit }}
+        run: |
+          rm -rf TVBoxOSC
+          git reset --hard
+          sed -i '/url =/d' ./.git/config
+          git config --local user.name ${{ secrets.NAME }}
+          git config --local user.email ${{ secrets.EMAIL }}
+          git remote set-url --add origin "https://${{ github.actor }}:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}"
+          git pull --rebase
+          # sed -i "/${{ matrix.userName }}\/${{ matrix.repoName }}/s#Updated: [a-zA-Z0-9]*#Updated: ${{ env.commit }}#" README.md
+
+
+          if grep -q "${{ matrix.userName }}\/${{ matrix.repoName }}\/tree\/${{ matrix.branchName }}" ${{ github.workspace }}/README.md; then
+              sed -i "/${{ matrix.userName }}\/${{ matrix.repoName }}\/tree\/${{ matrix.branchName }}/s#Updated: [a-zA-Z0-9]*#Updated: ${{ env.commit }}#" README.md
+          else
+              echo "- [${{ matrix.userName }}/${{ matrix.repoName }}/tree/${{ matrix.branchName }}](https://github.com/${{ matrix.userName }}/${{ matrix.repoName }}/tree/${{ matrix.branchName }}) (Updated: ${{ env.commit }})" >> ${{ github.workspace }}/README.md
+          fi
+
+          git add README.md
+          git commit -m "${{ matrix.userName }}-${{ matrix.repoName }}-${{ matrix.branchName }} » ${{ env.commit }} update at $(TZ='Asia/Shanghai' date +%Y-%m-%d)"
+          #git commit -m "${{ env.commit }}"
+          git push -u -f origin main
+          #continue-on-error: true 是因为 git commit 会失败也是预期的，这个步骤可以忽略失败。加上这个命令就可以在这个步骤失败的时候，不会影响其他步骤
+        continue-on-error: true
+
+      # - name: UPDATE README.md
+      #   if: ${{ env.commit }}
+      #   run: |
+      #     git config --local user.name ${{ secrets.NAME }}
+      #     git config --local user.email ${{ secrets.EMAIL }}
+      #     sed -i "/${{ matrix.userName }}\/${{ matrix.repoName }}\/tree\/${{ matrix.branchName }}/s#Updated: [a-zA-Z0-9]*#Updated: ${{ env.commit }}#" README.md
+      #     git add README.md
+      #     git commit -m "${{ matrix.userName }}-${{ matrix.repoName }}-${{ matrix.branchName }} » ${{ env.commit }} update at $(TZ='Asia/Shanghai' date +%Y-%m-%d)"
+      #     git push -f "https://${{ secrets.NAME }}:${{ github.token }}@github.com/${{ github.repository }}.git" main
+      #  continue-on-error: true       
+      
+
+        
+  clean:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete workflow runs
+        uses: AoThen/delete-workflow-runs@main
+        with:
+          retain_days: 7
+          keep_minimum_runs: 5
+
+      - name: Delete tags
+        uses: AoThen/delete-tags-without-release-action@main
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # - uses: AoThen/delete-older-releases@master
+      #   with:
+      #     keep_latest: 3
+      #     delete_expired_data: 10 # Optional parameters
+      #   env:
+      #     GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

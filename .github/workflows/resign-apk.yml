@@ -1,0 +1,136 @@
+name: Re-sign APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      apk_url:
+        description: '目标 APK 下载地址'
+        required: true
+        type: string
+      signing:
+        description: '签名选择（auto=按现状使用 secrets）'
+        required: true
+        default: auto
+        type: choice
+        options:
+          - auto
+          - secrets
+          - legado
+          - tvboxosc
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  sign:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete old workflow runs
+        uses: Mattraks/delete-workflow-runs@v2
+        with:
+          token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          retain_days: 7
+          keep_minimum_runs: 3
+      - name: Download APK
+        run: |
+          apk_url="${{ inputs.apk_url }}"
+          # GitHub Artifact 网页/下载 URL → API 下载 URL
+          if echo "$apk_url" | grep -qE 'github\.com/[^/]+/[^/]+/actions/(runs|download)/[^/]+/artifacts/'; then
+            owner=$(echo "$apk_url" | sed -E 's#https://github\.com/([^/]+)/([^/]+)/.*#\1#')
+            repo=$(echo "$apk_url" | sed -E 's#https://github\.com/([^/]+)/([^/]+)/.*#\2#')
+            artifact_id=$(echo "$apk_url" | sed -E 's#.*artifacts/([0-9]+).*#\1#')
+            apk_url="https://api.github.com/repos/$owner/$repo/actions/artifacts/$artifact_id/zip"
+            echo "转换为 API 下载地址: $apk_url"
+          fi
+
+          # 跨仓库 Artifact 下载需要专用 token，优先用 ARTIFACT_TOKEN
+          dl_token="${{ secrets.ARTIFACT_TOKEN }}"
+          [ -z "$dl_token" ] && dl_token="$GITHUB_TOKEN"
+          curl -L --max-time 600 --retry 3 -H "Authorization: token $dl_token" -o download.zip "$apk_url"
+          file download.zip | grep -q 'Zip archive' || { echo "ERROR: 下载的文件不是有效的 APK/ZIP"; exit 1; }
+
+          # 递归解包（GitHub Artifact 可能多层嵌套，如 ZIP→ZIP→APK）
+          mkdir -p work && cp download.zip work/ && cd work
+          for i in $(seq 1 10); do
+            apk_path=$(find . -type f -name "*.apk" | head -1)
+            if [ -n "$apk_path" ]; then
+              cp "$apk_path" ../original.apk
+              cd .. && rm -rf work
+              echo "找到 APK: $apk_path"
+              exit 0
+            fi
+            zip_path=$(find . -type f -name "*.zip" | head -1)
+            if [ -z "$zip_path" ]; then
+              echo "ERROR: 未找到 APK"
+              exit 1
+            fi
+            dir=$(dirname "$zip_path")
+            unzip -o "$zip_path" -d "$dir"
+            rm "$zip_path"
+          done
+          echo "ERROR: 递归解包超限"
+          exit 1
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'build-tools;34.0.0'
+
+      - uses: actions/checkout@v4
+
+      - name: Resolve Signing
+        id: signing
+        uses: ./.github/actions/resolve-signing
+        with:
+          signing: ${{ inputs.signing }}
+          default_signing: secrets
+
+      - name: Decode Keystore
+        env:
+          SIGNING_KEY_BASE64: ${{ secrets.SIGNING_KEY_BASE64 }}
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ "${{ steps.signing.outputs.is_repo }}" = "true" ]; then
+            cp -f "${{ steps.signing.outputs.jks_source }}" keystore.jks
+            echo "RA_KS_PASS=${{ steps.signing.outputs.jks_password }}" >> "$GITHUB_ENV"
+            echo "RA_ALIAS=${{ steps.signing.outputs.jks_alias }}" >> "$GITHUB_ENV"
+            echo "RA_KEY_PASS=${{ steps.signing.outputs.jks_password }}" >> "$GITHUB_ENV"
+          else
+            echo "$SIGNING_KEY_BASE64" | base64 -d > keystore.jks
+            echo "RA_KS_PASS=$KEY_STORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "RA_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "RA_KEY_PASS=$KEY_PASSWORD" >> "$GITHUB_ENV"
+          fi
+
+      - name: Strip Old Signature
+        run: |
+          unzip -o original.apk -d extracted
+          rm -rf extracted/META-INF/
+          cd extracted && zip -r -X ../unsigned.apk .
+
+      - name: Zipalign
+        run: $ANDROID_HOME/build-tools/34.0.0/zipalign -f -v 4 unsigned.apk aligned.apk
+
+      - name: Sign
+        run: |
+          $ANDROID_HOME/build-tools/34.0.0/apksigner sign \
+            --ks keystore.jks \
+            --ks-pass pass:${{ env.RA_KS_PASS }} \
+            --ks-key-alias ${{ env.RA_ALIAS }} \
+            --key-pass pass:${{ env.RA_KEY_PASS }} \
+            aligned.apk
+
+      - name: Verify
+        run: $ANDROID_HOME/build-tools/34.0.0/apksigner verify aligned.apk
+
+      - name: Upload Signed APK
+        uses: ./.github/actions/upload-sealed
+        with:
+          retention-days: 7
+          name: signed-apk
+          path: aligned.apk
+          signing_is_repo: ${{ steps.signing.outputs.is_repo }}
