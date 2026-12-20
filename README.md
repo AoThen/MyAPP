@@ -29,3 +29,4 @@ This repo relies on the following third-party projects:
 - [AoThen/tailscale-android](https://github.com/AoThen/tailscale-android) (Build via CI)
 - [AoThen/thunderbird-android](https://github.com/AoThen/thunderbird-android) (Build via CI)
 - [AoThen/WakeOnLan](https://github.com/AoThen/WakeOnLan) (Build via CI)
+- [AoThen/TodoApp](https://github.com/AoThen/TodoApp) (Build via CI)
