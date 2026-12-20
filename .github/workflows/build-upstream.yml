@@ -228,19 +228,34 @@ jobs:
       - name: Release Apk Sign
         if: ${{ env.commit }}
         working-directory: Build_Median_${{ env.BRANCH_SAFE }}
+        env:
+          SIGNING_KEY_BASE64: ${{ secrets.SIGNING_KEY_BASE64 }}
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          if [ "${{ steps.signing.outputs.is_repo }}" != "true" ]; then
-            echo "::error::median 项目不支持 secrets 签名，请选择 auto/legado/tvboxosc"
-            exit 1
+          if [ "${{ steps.signing.outputs.is_repo }}" = "true" ]; then
+            cp -f "${{ steps.signing.outputs.jks_source }}" keystore.jks
+            test -f keystore.jks
+            {
+              echo "MEDIAN_KEYSTORE=$PWD/keystore.jks"
+              echo "MEDIAN_STOREPASS=${{ steps.signing.outputs.jks_password }}"
+              echo "MEDIAN_KEY_ALIAS=${{ steps.signing.outputs.jks_alias }}"
+              echo "MEDIAN_KEYPASS=${{ steps.signing.outputs.jks_password }}"
+            } >> "$GITHUB_ENV"
+          else
+            for v in SIGNING_KEY_BASE64 KEY_STORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+              [ -n "${!v}" ] || { echo "::error::$v 未配置"; exit 1; }
+            done
+            echo "$SIGNING_KEY_BASE64" | base64 -d > keystore.jks
+            test -s keystore.jks
+            {
+              echo "MEDIAN_KEYSTORE=$PWD/keystore.jks"
+              echo "MEDIAN_STOREPASS=$KEY_STORE_PASSWORD"
+              echo "MEDIAN_KEY_ALIAS=$KEY_ALIAS"
+              echo "MEDIAN_KEYPASS=$KEY_PASSWORD"
+            } >> "$GITHUB_ENV"
           fi
-          cp -f "${{ steps.signing.outputs.jks_source }}" keystore.jks
-          test -f keystore.jks
-          {
-            echo "MEDIAN_KEYSTORE=$PWD/keystore.jks"
-            echo "MEDIAN_STOREPASS=${{ steps.signing.outputs.jks_password }}"
-            echo "MEDIAN_KEY_ALIAS=${{ steps.signing.outputs.jks_alias }}"
-            echo "MEDIAN_KEYPASS=${{ steps.signing.outputs.jks_password }}"
-          } >> "$GITHUB_ENV"
 
       - name: Set up JDK 17
         if: ${{ env.commit }}
