@@ -32,6 +32,10 @@ on:
           - auto
           - legado
           - tvboxosc
+
+env:
+  APK_PASSWORD: ${{ secrets.APK_PASSWORD }}
+
 jobs:
   build:
     runs-on: ubuntu-latest

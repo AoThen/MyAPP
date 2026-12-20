@@ -32,7 +32,7 @@ runs:
       id: resolve
       shell: bash
       env:
-        APK_PASSWORD: ${{ secrets.APK_PASSWORD }}
+        APK_PASSWORD: ${{ env.APK_PASSWORD }}
         IN_NAME: ${{ inputs.name }}
         IN_PATH: ${{ inputs.path }}
         IN_RETENTION: ${{ inputs.retention-days }}

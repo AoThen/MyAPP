@@ -39,6 +39,7 @@ permissions:
 env:
   INPUT_BUILD_TYPE: ${{ inputs.build_type }}
   INPUT_SIGNING: ${{ inputs.signing }}
+  APK_PASSWORD: ${{ secrets.APK_PASSWORD }}
 
 jobs:
   legado:
