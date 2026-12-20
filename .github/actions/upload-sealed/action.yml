@@ -89,7 +89,7 @@ runs:
           rels+=("${f#"$GITHUB_WORKSPACE"/}")
         done
         out="${name}-encrypted.zip"
-        7z a -p"$APK_PASSWORD" -mhe=on -tzip "$out" "${rels[@]}" >/dev/null
+        7z a -p"$APK_PASSWORD" -tzip "$out" "${rels[@]}" >/dev/null
         echo "upload_path=$out" >> "$GITHUB_OUTPUT"
         echo "secrets 签名，已加密打包: $out (${#files[@]} 个文件)"
 
