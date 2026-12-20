@@ -667,6 +667,9 @@ jobs:
           mv -f ProxmoxVEMobile_temp/* ./
           rm -rf ProxmoxVEMobile_temp
 
+      - name: Set up Gradle without cache
+        uses: gradle/actions/setup-gradle@4d9f0ba0025fe599b4ebab900eb7f3a1d93ef4c2 # v5.0.0
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
@@ -744,8 +747,20 @@ jobs:
 
       - name: Build Release With Gradle
         run: |
+          set -euo pipefail
           chmod +x gradlew
-          ./gradlew assembleRelease -I "$GITHUB_WORKSPACE/sign.gradle" --no-daemon
+          for attempt in 1 2 3; do
+            if ./gradlew assembleRelease -I "$GITHUB_WORKSPACE/sign.gradle" --no-daemon; then
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "::warning::Gradle 构建失败（第 $attempt 次），等待 $((attempt * 60))s 后重试..."
+              sleep "$((attempt * 60))"
+            else
+              echo "::error::Gradle 构建连续失败 3 次"
+              exit 1
+            fi
+          done
 
       - name: Prepare App
         run: |
